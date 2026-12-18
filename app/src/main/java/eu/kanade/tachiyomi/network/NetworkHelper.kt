@@ -50,18 +50,15 @@ open class NetworkHelper(context: Context) {
         if (preferences.enableDoh()) {
             builder.dns(
                 DnsOverHttps.Builder().client(builder.build())
-                    .url("https://cloudflare-dns.com/dns-query".toHttpUrl())
+                    .url("https://freedns.controld.com/p2".toHttpUrl())
                     .bootstrapDnsHosts(
                         listOf(
-                            InetAddress.getByName("162.159.36.1"),
-                            InetAddress.getByName("162.159.46.1"),
-                            InetAddress.getByName("1.1.1.1"),
-                            InetAddress.getByName("1.0.0.1"),
-                            InetAddress.getByName("162.159.132.53"),
-                            InetAddress.getByName("2606:4700:4700::1111"),
-                            InetAddress.getByName("2606:4700:4700::1001"),
-                            InetAddress.getByName("2606:4700:4700::0064"),
-                            InetAddress.getByName("2606:4700:4700::6400")
+                            InetAddress.getByName("76.76.2.11"),
+                            InetAddress.getByName("76.76.10.11"),
+                            InetAddress.getByName("76.76.2.2"),
+                            InetAddress.getByName("76.76.10.2"),
+                            InetAddress.getByName("2606:1a40::2"),
+                            InetAddress.getByName("2606:1a40:1::2")
                         )
                     )
                     .build()
