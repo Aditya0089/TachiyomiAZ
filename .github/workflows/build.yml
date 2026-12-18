@@ -8,7 +8,7 @@ on:
 
 jobs:
   apk:
-    name: Generate Debug APK
+    name: Generate Release APK
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -52,16 +52,27 @@ jobs:
               "configuration_version": "1"
           }
           pathlib.Path("app/google-services.json").write_text(json.dumps(data, indent=2))
-          print("Generated dummy google-services.json for:", sorted(pkgs))
           EOF
 
-      - name: Build Android 8+ Debug APK
+      - name: Build Android 8+ Release APK
         run: |
           chmod +x ./gradlew
-          ./gradlew assembleStandardApi26Debug --no-daemon
+          ./gradlew assembleStandardApi26Release --no-daemon
 
-      - name: Upload APK
+      - name: Zipalign and Sign Release APK
+        run: |
+          KEYSTORE="/tmp/release.jks"
+          keytool -genkeypair -keystore "$KEYSTORE" -alias tachi -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=TachiyomiAZ,O=Custom,C=ID"
+          UNSIGNED=$(ls app/build/outputs/apk/standardApi26/release/*.apk | head -n 1)
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          ZIPALIGN=$(find "$ANDROID_HOME/build-tools" -name zipalign | sort -V | tail -n 1)
+          "$ZIPALIGN" -f -p 4 "$UNSIGNED" /tmp/aligned.apk
+          mkdir -p out_apk
+          "$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android --ks-key-alias tachi --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out "out_apk/TachiyomiAZ-CBZ-Release-Android8.apk" /tmp/aligned.apk
+          "$APKSIGNER" verify "out_apk/TachiyomiAZ-CBZ-Release-Android8.apk"
+
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: TachiyomiAZ-CBZ-Android8
-          path: app/build/outputs/apk/standardApi26/debug/*.apk
+          name: TachiyomiAZ-CBZ-Release-Android8
+          path: out_apk/TachiyomiAZ-CBZ-Release-Android8.apk
