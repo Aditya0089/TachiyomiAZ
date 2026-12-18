@@ -33,9 +33,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.Response
 import timber.log.Timber
@@ -71,7 +69,9 @@ class Downloader(
 
     private val sourceSemaphore = Semaphore(5)
 
-    private val sourceMutexes = ConcurrentHashMap<Long, Mutex>()
+    private val sourceSlots = ConcurrentHashMap<Long, Semaphore>()
+
+    private var lastConcurrencyLimit: Int = 1
 
     private val downloadsFlow = MutableSharedFlow<List<Download>>(extraBufferCapacity = 64)
 
@@ -152,14 +152,20 @@ class Downloader(
         isRunning = true
         runningFlow.value = true
 
+        val limit = if (preferences.downloadTwoChapters().get()) 2 else 1
+        if (limit != lastConcurrencyLimit) {
+            sourceSlots.clear()
+            lastConcurrencyLimit = limit
+        }
+
         downloaderJob?.cancel()
         downloaderJob =
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 downloadsFlow.collect { downloads ->
                     downloads.forEach { download ->
                         launch {
-                            val mutex = sourceMutexes.getOrPut(download.source.id) { Mutex() }
-                            mutex.withLock {
+                            val sourceLock = sourceSlots.getOrPut(download.source.id) { Semaphore(limit) }
+                            sourceLock.withPermit {
                                 sourceSemaphore.withPermit {
                                     try {
                                         val result = downloadChapter(download)
