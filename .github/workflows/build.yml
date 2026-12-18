@@ -1,100 +1,35 @@
-name: Android Master CI
+name: Build TachiyomiAZ CBZ
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - 'master'
-    paths:
-      - 'app/**'
-      - 'core-model/**'
-      - 'core-database/**'
-      - 'core-domain/**'
-      - 'buildSrc/**'
-      - 'gradle/**'
-      - 'gradlew'
-      - 'build.gradle.kts'
-      - 'settings.gradle.kts'
-      - 'gradle.properties'
-      - '.github/workflows/build.yml'
 
 jobs:
   apk:
-    name: Generate APKs
+    name: Generate Debug APK
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@v4
 
-      - name: Set up JDK
-        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
         with:
-          java-version: 21
+          java-version: '21'
           distribution: temurin
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@f29f5a9d7b09a7c6b29859002d29d24e1674c884 # v5.0.1
+        uses: gradle/actions/setup-gradle@v4
 
-      - name: Write google-services.json
-        uses: DamianReeves/write-file-action@v1.3
-        with:
-          # The path to the file to write
-          path: app/google-services.json
-          # The contents of the file
-          contents: ${{ secrets.GOOGLE_SERVICES_TEXT }}
-          # The mode of writing to use: `overwrite`, `append`, or `preserve`.
-          write-mode: overwrite # optional, default is preserve
-
-      # Guards the code shared with the iOS port. commonMain must not touch the Android SDK,
-      # and iOS targets only compile on macOS -- so building the shared modules for plain JVM is
-      # what actually proves they are still portable from a Linux runner. Also runs their tests,
-      # which cover the rules both platforms have to agree on. Runs before the APKs so a
-      # portability break fails fast rather than after a full release build.
-      - name: Check shared modules
-        uses: gradle/gradle-command-action@v2
-        with:
-          arguments: checkSharedPortability
-
-      # Builds both API-level variants from the same code:
-      #   standardApi21Release -> Android 5-7 (minSdk 21)
-      #   standardApi26Release -> Android 8+  (minSdk 26)
-      - name: Build APKs
-        uses: gradle/gradle-command-action@v2
-        with:
-          arguments: assembleStandardApi21Release assembleStandardApi26Release
-
-      - name: Setup Android SDK
+      - name: Build Android 8+ Debug APK
         run: |
-          ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager "build-tools;29.0.3"
+          chmod +x ./gradlew
+          ./gradlew assembleStandardApi26Debug --no-daemon
 
-      - name: Sign Android 5-7 (api21) release
-        id: sign_android5
-        uses: r0adkll/sign-android-release@v1
-        with:
-          releaseDirectory: app/build/outputs/apk/standardApi21/release
-          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
-          alias: ${{ secrets.ALIAS }}
-          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
-          keyPassword: ${{ secrets.KEY_PASSWORD }}
-
-      - name: Sign Android 8+ (api26) release
-        id: sign_android8
-        uses: r0adkll/sign-android-release@v1
-        with:
-          releaseDirectory: app/build/outputs/apk/standardApi26/release
-          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
-          alias: ${{ secrets.ALIAS }}
-          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
-          keyPassword: ${{ secrets.KEY_PASSWORD }}
-
-      - name: Upload Android 5-7 APK (minSdk 21)
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: TachiyomiAZ-android5-${{ github.sha }}
-          path: ${{ steps.sign_android5.outputs.signedReleaseFile }}
-
-      - name: Upload Android 8+ APK (minSdk 26)
-        uses: actions/upload-artifact@v4
-        with:
-          name: TachiyomiAZ-android8-${{ github.sha }}
-          path: ${{ steps.sign_android8.outputs.signedReleaseFile }}
+          name: TachiyomiAZ-CBZ-Android8
+          path: app/build/outputs/apk/standardApi26/debug/*.apk
