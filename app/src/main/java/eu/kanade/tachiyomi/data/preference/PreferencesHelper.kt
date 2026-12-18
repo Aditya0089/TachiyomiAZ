@@ -145,14 +145,6 @@ class PreferencesHelper(val context: Context) : DownloadPreferences {
 
     fun landscapeColumns() = flowPrefs.getInt(Keys.landscapeColumns, 0)
 
-    /**
-     * Which titles a library update skips.
-     *
-     * The old "only update ongoing manga" switch is carried over the first time this is read, so
-     * someone who had it on keeps that behaviour instead of silently having it turned off by an
-     * update. It is a one-shot migration -- guarded by its own flag -- because otherwise clearing
-     * the completed filter would be undone every launch.
-     */
     fun libraryUpdateSkip(): Preference<Set<String>> {
         if (!prefs.getBoolean(Keys.libraryUpdateSkipMigrated, false)) {
             prefs.edit()
@@ -238,7 +230,6 @@ class PreferencesHelper(val context: Context) : DownloadPreferences {
 
     fun unreadBadge() = flowPrefs.getBoolean(Keys.unreadBadge, true)
 
-    // J2K converted from boolean to integer
     fun filterDownloaded() = flowPrefs.getInt(Keys.filterDownloaded, 0)
 
     fun filterUnread() = flowPrefs.getInt(Keys.filterUnread, 0)
@@ -275,7 +266,7 @@ class PreferencesHelper(val context: Context) : DownloadPreferences {
 
     fun defaultCategory() = prefs.getInt(Keys.defaultCategory, -1)
 
-    fun skipRead() = prefs.getBoolean(Keys.skipRead, false)
+    fun skipRead() = flowPrefs.getBoolean(Keys.skipRead, false)
 
     fun skipFiltered() = flowPrefs.getBoolean(Keys.skipFiltered, true)
 
@@ -299,8 +290,6 @@ class PreferencesHelper(val context: Context) : DownloadPreferences {
             "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36"
         )
 
-    // --> AZ J2K CHERRYPICKING
-
     fun defaultMangaOrder() = flowPrefs.getString("default_manga_order", "")
 
     fun migrationSources() = flowPrefs.getString("migrate_sources", "")
@@ -311,16 +300,6 @@ class PreferencesHelper(val context: Context) : DownloadPreferences {
 
     fun skipPreMigration() = flowPrefs.getBoolean(Keys.skipPreMigration, false)
 
-    /**
-     * Normalizes library preferences written by older AZ and J2K-derived builds before any
-     * typed preference reads occur. SharedPreferences retains the old value type across an APK
-     * update, so asking FlowSharedPreferences for an Int when the key still contains a Boolean or
-     * String otherwise returns the default (or throws, depending on the call path).
-     *
-     * This is intentionally idempotent instead of version-gated: the native migration version
-     * numbers diverged between the upstream variants, while inspecting the stored type tells us
-     * exactly whether conversion is needed.
-     */
     private fun migrateLibraryPreferences() {
         val stored = prefs.all
         val editor = prefs.edit()
@@ -424,9 +403,6 @@ class PreferencesHelper(val context: Context) : DownloadPreferences {
             else -> null
         }
 
-    // <--
-
-    // --> EH
     fun eh_isHentaiEnabled() = flowPrefs.getBoolean(Keys.eh_is_hentai_enabled, false)
 
     fun enableExhentai() = flowPrefs.getBoolean(Keys.eh_enableExHentai, false)
@@ -451,7 +427,6 @@ class PreferencesHelper(val context: Context) : DownloadPreferences {
 
     fun hasPerformedURLMigration() = flowPrefs.getBoolean("performed_url_migration", false)
 
-    // EH Cookies
     fun memberIdVal() = flowPrefs.getString("eh_ipb_member_id", "")
 
     fun passHashVal() = flowPrefs.getString("eh_ipb_pass_hash", "")
@@ -468,7 +443,6 @@ class PreferencesHelper(val context: Context) : DownloadPreferences {
 
     fun eh_hathPerksCookies() = flowPrefs.getString(Keys.eh_hathPerksCookie, "")
 
-    // Lock
     fun eh_lockHash() = flowPrefs.getString(Keys.eh_lock_hash, "")
 
     fun eh_lockSalt() = flowPrefs.getString(Keys.eh_lock_salt, "")
@@ -507,12 +481,4 @@ class PreferencesHelper(val context: Context) : DownloadPreferences {
 
     fun eh_delegateSources() = flowPrefs.getBoolean(Keys.eh_delegateSources, true)
 
-    fun eh_lastVersionCode() = flowPrefs.getInt("eh_last_version_code", 0)
-
-    fun eh_savedSearches() = flowPrefs.getStringSet("eh_saved_searches", emptySet())
-
-    fun eh_logLevel() = flowPrefs.getInt(Keys.eh_logLevel, 0)
-
-    fun eh_enableSourceBlacklist() = flowPrefs.getBoolean(Keys.eh_enableSourceBlacklist, true)
-
-    fun eh_autoUpdateFrequency() = flowPrefs.getInt(Keys.
+    fun eh_lastVersionCode() = flowPrefs.getInt("eh_last_version_code", 0
