@@ -22,8 +22,9 @@
     <color name="dialogLight">@color/md_white_1000</color>
     <color name="selectorColorLight">@color/md_blue_A400_38</color>
 
-    <color name="fumo_primary">#a3d9e4</color>
-    <color name="fumo_secondary">#2abddb</color>
+    <color name="fumo_primary">#282E4B</color>
+    <color name="fumo_secondary">#729AF2</color>
+    <color name="fumo_status_bar">#1C2036</color>
 
     <color name="FOOF">#FF00FF</color>
     <color name="FOO" >#FFFF00</color>
