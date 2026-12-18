@@ -43,12 +43,6 @@ class DownloadProvider(private val context: Context) {
             .launchIn(scope)
     }
 
-    /**
-     * Returns the download directory for a manga. For internal use only.
-     *
-     * @param manga the manga to query.
-     * @param source the source of the manga.
-     */
     internal fun getMangaDir(
         manga: Manga,
         source: Source
@@ -62,11 +56,6 @@ class DownloadProvider(private val context: Context) {
         }
     }
 
-    /**
-     * Returns the download directory for a source if it exists.
-     *
-     * @param source the source to query.
-     */
     fun findSourceDir(source: Source): UniFile? {
         return findSourceDirs(source).firstOrNull()
     }
@@ -75,12 +64,6 @@ class DownloadProvider(private val context: Context) {
         return listOf(downloadsDir).findChildren(getValidSourceDirNames(source))
     }
 
-    /**
-     * Returns the download directory for a manga if it exists.
-     *
-     * @param manga the manga to query.
-     * @param source the source of the manga.
-     */
     fun findMangaDir(
         manga: Manga,
         source: Source
@@ -95,13 +78,6 @@ class DownloadProvider(private val context: Context) {
         return findSourceDirs(source).findChildren(getValidMangaDirNames(manga))
     }
 
-    /**
-     * Returns the download directory for a chapter if it exists.
-     *
-     * @param chapter the chapter to query.
-     * @param manga the manga of the chapter.
-     * @param source the source of the chapter.
-     */
     fun findChapterDir(
         chapter: Chapter,
         manga: Manga,
@@ -110,13 +86,6 @@ class DownloadProvider(private val context: Context) {
         return findMangaDirs(manga, source).findChildren(getValidChapterDirNames(chapter)).firstOrNull()
     }
 
-    /**
-     * Returns a list of downloaded directories for the chapters that exist.
-     *
-     * @param chapters the chapters to query.
-     * @param manga the manga of the chapter.
-     * @param source the source of the chapter.
-     */
     fun findChapterDirs(
         chapters: List<Chapter>,
         manga: Manga,
@@ -136,15 +105,6 @@ class DownloadProvider(private val context: Context) {
         }
     }
 
-    /**
-     * Returns the children of these directories named any of [names], ordered by [names].
-     *
-     * Every lookup on a SAF tree lists the whole directory, and a source directory can hold
-     * thousands of galleries, so each directory is listed once and matched against every name,
-     * instead of being listed once per name. Every name is still tried, so a download made under
-     * either filename setting is found whichever setting is on now. Names are deduplicated only
-     * because an all-ASCII title builds the same name both ways.
-     */
     private fun List<UniFile>.findChildren(names: List<String>): List<UniFile> {
         val wanted = names.distinct()
         return flatMap { dir ->
@@ -157,11 +117,6 @@ class DownloadProvider(private val context: Context) {
         }.sortedBy { wanted.indexOf(it.name) }
     }
 
-    /**
-     * Returns the download directory name for a source.
-     *
-     * @param source the source to query.
-     */
     fun getSourceDirName(source: Source, disallowNonAscii: Boolean = preferences.disallowNonAsciiFilenames().get()): String {
         return DiskUtil.buildValidFilename(source.toString(), disallowNonAscii = disallowNonAscii)
     }
@@ -173,11 +128,6 @@ class DownloadProvider(private val context: Context) {
         )
     }
 
-    /**
-     * Returns the download directory name for a manga.
-     *
-     * @param manga the manga to query.
-     */
     fun getMangaDirName(manga: Manga, disallowNonAscii: Boolean = preferences.disallowNonAsciiFilenames().get()): String {
         return DiskUtil.buildValidFilename(manga.title, disallowNonAscii = disallowNonAscii)
     }
@@ -189,11 +139,6 @@ class DownloadProvider(private val context: Context) {
         )
     }
 
-    /**
-     * Returns the chapter directory name for a chapter.
-     *
-     * @param chapter the chapter to query.
-     */
     fun getChapterDirName(chapter: Chapter, disallowNonAscii: Boolean = preferences.disallowNonAsciiFilenames().get()): String {
         return DiskUtil.buildValidFilename(
             when {
@@ -204,25 +149,19 @@ class DownloadProvider(private val context: Context) {
         )
     }
 
-    /**
-     * Returns valid downloaded chapter directory names.
-     *
-     * @param chapter the chapter to query.
-     */
     fun getValidChapterDirNames(chapter: Chapter): List<String> {
-        return listOfNotNull(
+        val baseNames = listOfNotNull(
             getChapterDirName(chapter, true),
             getChapterDirName(chapter, false),
-            // Legacy chapter directory name used in v0.9.2 and before
             DiskUtil.buildValidFilename(chapter.name),
-            // Chapters with a blank scanlator were previously stored as an empty
-            // string, producing a leading underscore (e.g. "_Ch.1"). Match those
-            // folders too now that blank scanlators are normalized to null.
             if (chapter.scanlator == null) {
                 DiskUtil.buildValidFilename("_${chapter.name}")
             } else {
                 null
             }
-        )
+        ).distinct()
+        return baseNames.flatMap { name ->
+            listOf("$name.cbz", name, "$name.zip")
+        }
     }
 }
