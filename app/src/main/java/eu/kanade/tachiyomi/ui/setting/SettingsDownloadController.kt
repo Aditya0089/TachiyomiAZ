@@ -69,6 +69,12 @@ class SettingsDownloadController : SettingsController() {
                 titleRes = R.string.pref_download_only_over_wifi
                 defaultValue = true
             }
+            switchPreference {
+                key = "download_two_chapters"
+                title = "Download 2 chapter sekaligus"
+                summary = "Unduh 2 chapter bersamaan dari sumber yang sama (matikan jika terkena batas server)"
+                defaultValue = false
+            }
             preferenceCategory {
                 titleRes = R.string.pref_remove_after_read
 
