@@ -266,9 +266,9 @@ class PreferencesHelper(val context: Context) : DownloadPreferences {
 
     fun defaultCategory() = prefs.getInt(Keys.defaultCategory, -1)
 
-    fun skipRead() = flowPrefs.getBoolean(Keys.skipRead, false)
+    fun skipRead() = prefs.getBoolean(Keys.skipRead, false)
 
-    fun skipFiltered() = flowPrefs.getBoolean(Keys.skipFiltered, true)
+    fun skipFiltered() = prefs.getBoolean(Keys.skipFiltered, true)
 
     fun migrateFlags() = flowPrefs.getInt("migrate_flags", Int.MAX_VALUE)
 
@@ -481,4 +481,51 @@ class PreferencesHelper(val context: Context) : DownloadPreferences {
 
     fun eh_delegateSources() = flowPrefs.getBoolean(Keys.eh_delegateSources, true)
 
-    fun eh_lastVersionCode() = flowPrefs.getInt("eh_last_version_code", 0
+    fun eh_lastVersionCode() = flowPrefs.getInt("eh_last_version_code", 0)
+
+    fun eh_savedSearches() = flowPrefs.getStringSet("eh_saved_searches", emptySet())
+
+    fun eh_logLevel() = flowPrefs.getInt(Keys.eh_logLevel, 0)
+
+    fun eh_enableSourceBlacklist() = flowPrefs.getBoolean(Keys.eh_enableSourceBlacklist, true)
+
+    fun eh_autoUpdateFrequency() = flowPrefs.getInt(Keys.eh_autoUpdateFrequency, 1)
+
+    fun eh_autoUpdateRequirements() = prefs.getStringSet(Keys.eh_autoUpdateRestrictions, emptySet())
+
+    fun eh_autoUpdateStats() = flowPrefs.getString(Keys.eh_autoUpdateStats, "")
+
+    fun eh_aggressivePageLoading() = flowPrefs.getBoolean(Keys.eh_aggressivePageLoading, false)
+
+    fun eh_hl_useHighQualityThumbs() = flowPrefs.getBoolean(Keys.eh_hl_useHighQualityThumbs, false)
+
+    fun eh_library_corner_radius() = flowPrefs.getInt(Keys.eh_library_rounded_corners, 4)
+
+    fun eh_preload_size() = flowPrefs.getInt(Keys.eh_preload_size, 4)
+
+    fun eh_useAutoWebtoon() = flowPrefs.getBoolean(Keys.eh_use_auto_webtoon, true)
+
+    fun eh_watchedListDefaultState() = flowPrefs.getBoolean(Keys.eh_watched_list_default_state, false)
+
+    fun eh_settingsLanguages() =
+        flowPrefs.getString(
+            Keys.eh_settings_languages,
+            "false*false*false\nfalse*false*false\nfalse*false*false\nfalse*false*false\nfalse*false*false\nfalse*false*false\nfalse*false*false\nfalse*false*false\nfalse*false*false\nfalse*false*false\nfalse*false*false\nfalse*false*false\nfalse*false*false\nfalse*false*false\nfalse*false*false\nfalse*false*false\nfalse*false*false"
+        )
+
+    fun eh_EnabledCategories() =
+        flowPrefs.getString(
+            Keys.eh_enabled_categories,
+            "false,false,false,false,false,false,false,false,false,false"
+        )
+
+    fun startReadingButton() = flowPrefs.getBoolean(Keys.startReadingButton, true)
+
+    fun createLegacyBackup() = flowPrefs.getBoolean(Keys.createLegacyBackup, false)
+
+    fun extensionRepos() = flowPrefs.getStringSet(Keys.extensionRepos, emptySet())
+
+    fun disallowNonAsciiFilenames() = flowPrefs.getBoolean(Keys.disallowNonAsciiFilenames, false)
+
+    fun downloadTwoChapters() = flowPrefs.getBoolean("download_two_chapters", false)
+}
