@@ -54,6 +54,7 @@ internal class DownloadNotifier(private val context: Context) {
     /**
      * Updated when paused
      */
+    @Volatile
     var paused = false
 
     /**
@@ -87,7 +88,11 @@ internal class DownloadNotifier(private val context: Context) {
      *
      * @param download download object containing download information.
      */
+    @Synchronized
     fun onProgressChange(download: Download) {
+        if (paused) return
+        val pages = download.pages ?: return
+
         with(progressNotificationBuilder) {
             // Check if first call.
             if (!isDownloading) {
@@ -109,7 +114,7 @@ internal class DownloadNotifier(private val context: Context) {
                 context.getString(
                     R.string.chapter_downloading_progress,
                     download.downloadedImages,
-                    download.pages!!.size
+                    pages.size
                 )
 
             if (preferences.hideNotificationContent()) {
@@ -122,7 +127,7 @@ internal class DownloadNotifier(private val context: Context) {
                 setContentText(downloadingProgressText)
             }
 
-            setProgress(download.pages!!.size, download.downloadedImages, false)
+            setProgress(pages.size, download.downloadedImages, false)
 
             show(Notifications.ID_DOWNLOAD_CHAPTER_PROGRESS)
         }
@@ -131,7 +136,9 @@ internal class DownloadNotifier(private val context: Context) {
     /**
      * Show notification when download is paused.
      */
+    @Synchronized
     fun onPaused() {
+        paused = true
         with(progressNotificationBuilder) {
             setContentTitle(context.getString(R.string.chapter_paused))
             setContentText(context.getString(R.string.download_notifier_download_paused))
@@ -164,6 +171,7 @@ internal class DownloadNotifier(private val context: Context) {
     /**
      *  This function shows a notification to inform download tasks are done.
      */
+    @Synchronized
     fun onComplete() {
         if (!errorThrown) {
             // Create notification
