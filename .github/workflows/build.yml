@@ -23,10 +23,42 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Create dummy google-services.json
+        run: |
+          python3 - << 'EOF'
+          import json, re, pathlib
+          txt = ""
+          for p in pathlib.Path("app").glob("build.gradle*"):
+              txt += p.read_text(errors="ignore")
+          base = re.findall(r'applicationId\s*[=]?\s*["\']([^"\']+)["\']', txt)
+          pkgs = set(base) if base else {"eu.kanade.tachiyomi.az"}
+          for b in list(pkgs):
+              pkgs.add(b + ".debug")
+              pkgs.add(b + ".az")
+              pkgs.add(b + ".az.debug")
+          pkgs.update(["eu.kanade.tachiyomi", "eu.kanade.tachiyomi.debug", "eu.kanade.tachiyomi.az", "eu.kanade.tachiyomi.az.debug"])
+          data = {
+              "project_info": {"project_number": "1234567890", "project_id": "dummy-tachi"},
+              "client": [
+                  {
+                      "client_info": {
+                          "mobilesdk_app_id": f"1:1234567890:android:{i:016x}",
+                          "android_client_info": {"package_name": pkg}
+                      },
+                      "api_key": [{"current_key": "AIzaSyDummyKeyForBuildOnly1234567890123"}]
+                  }
+                  for i, pkg in enumerate(sorted(pkgs))
+              ],
+              "configuration_version": "1"
+          }
+          pathlib.Path("app/google-services.json").write_text(json.dumps(data, indent=2))
+          print("Generated dummy google-services.json for:", sorted(pkgs))
+          EOF
+
       - name: Build Android 8+ Debug APK
         run: |
           chmod +x ./gradlew
-          ./gradlew assembleStandardApi26Debug -x processStandardApi26DebugGoogleServices --no-daemon
+          ./gradlew assembleStandardApi26Debug --no-daemon
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
