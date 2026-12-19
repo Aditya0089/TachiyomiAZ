@@ -3,6 +3,11 @@ package eu.kanade.tachiyomi.ui.setting
 import android.app.AlertDialog
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -10,8 +15,20 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.text.Editable
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.util.LruCache
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.BaseAdapter
+import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
@@ -21,19 +38,25 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipInputStream
 
 private data class TransferFile(
     val relPath: String,
@@ -45,14 +68,17 @@ private data class TransferChapter(
     val manga: String,
     val name: String,
     val files: List<TransferFile>
-)
+) {
+    val totalBytes: Long get() = files.sumOf { it.size }
+}
 
 private data class TransferManga(
     val source: String,
     val name: String,
     val chapters: List<TransferChapter>
 ) {
-    val displayTitle: String get() = "$name ($source)"
+    val key: String get() = "$source||$name"
+    val totalBytes: Long get() = chapters.sumOf { it.totalBytes }
 }
 
 private data class SharedDoc(
@@ -62,7 +88,53 @@ private data class SharedDoc(
     val uri: Uri? = null
 )
 
-private object LocalIpUtil {
+private data class DiscoveredSender(
+    val name: String,
+    val hostPort: String,
+    val mode: String
+)
+
+private object TransferUiUtil {
+    const val HTTP_PORT = 8080
+    const val DISCOVERY_PORT = 8081
+    const val DISCOVER_REQ = "TACHI_TRANSFER_DISCOVER"
+    const val DISCOVER_ACK = "TACHI_TRANSFER_HERE"
+
+    val accentBlue = Color.parseColor("#1976D2")
+    val mutedGray = Color.parseColor("#607D8B")
+    val cardBg = Color.parseColor("#FFFFFF")
+    val surfaceBg = Color.parseColor("#F4F6F9")
+    val titleColor = Color.parseColor("#1F2937")
+    val subtitleColor = Color.parseColor("#6B7280")
+    val badgeBg = Color.parseColor("#E3F2FD")
+    val dividerColor = Color.parseColor("#E5E7EB")
+
+    fun dp(context: Context, value: Int): Int {
+        return (value * context.resources.displayMetrics.density).toInt()
+    }
+
+    fun roundedBg(color: Int, radiusDp: Int, context: Context, strokeColor: Int? = null): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(context, radiusDp).toFloat()
+            if (strokeColor != null) setStroke(dp(context, 1), strokeColor)
+        }
+    }
+
+    fun makeActionButton(context: Context, label: String, bgColor: Int, textColor: Int = Color.WHITE): Button {
+        return Button(context).apply {
+            text = label
+            isAllCaps = false
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(textColor)
+            background = roundedBg(bgColor, 8, context)
+            setPadding(dp(context, 14), dp(context, 8), dp(context, 14), dp(context, 8))
+            minHeight = dp(context, 38)
+            minimumHeight = dp(context, 38)
+        }
+    }
+
     fun getLocalIp(): String? {
         return try {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
@@ -84,6 +156,25 @@ private object LocalIpUtil {
         }
     }
 
+    fun getBroadcastAddresses(): List<InetAddress> {
+        val result = linkedSetOf<InetAddress>()
+        try {
+            result.add(InetAddress.getByName("255.255.255.255"))
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return result.toList()
+            for (nif in interfaces) {
+                if (!nif.isUp || nif.isLoopback) continue
+                for (ia in nif.interfaceAddresses) {
+                    val addr = ia.address
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        ia.broadcast?.let { result.add(it) }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return result.toList()
+    }
+
     fun formatSize(bytes: Long): String {
         if (bytes < 0) return "?"
         if (bytes < 1024) return "$bytes B"
@@ -93,25 +184,32 @@ private object LocalIpUtil {
         if (mb < 1024) return String.format("%.1f MB", mb)
         return String.format("%.2f GB", mb / 1024.0)
     }
+
+    fun isImageName(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext in setOf("jpg", "jpeg", "png", "webp")
+    }
 }
 
 private class TransferHttpServer(
     private val context: Context,
     private val comicRoot: UniFile?,
     private val sharedDocs: List<SharedDoc>,
-    private val port: Int = 8080
+    private val port: Int = TransferUiUtil.HTTP_PORT
 ) {
     private var serverSocket: ServerSocket? = null
+    private var discoverySocket: DatagramSocket? = null
     private val running = AtomicBoolean(false)
     private val pool = Executors.newCachedThreadPool()
 
     fun start(onStarted: (String) -> Unit, onError: (Exception) -> Unit) {
         if (running.getAndSet(true)) return
+        startDiscoveryResponder()
         Thread {
             try {
                 val socket = ServerSocket(port)
                 serverSocket = socket
-                val ip = LocalIpUtil.getLocalIp() ?: "192.168.x.x"
+                val ip = TransferUiUtil.getLocalIp() ?: "192.168.x.x"
                 onStarted("$ip:$port")
 
                 while (running.get()) {
@@ -126,6 +224,43 @@ private class TransferHttpServer(
                 if (running.get()) onError(e)
             } finally {
                 running.set(false)
+                try { discoverySocket?.close() } catch (_: Exception) {}
+            }
+        }.start()
+    }
+
+    private fun startDiscoveryResponder() {
+        Thread {
+            try {
+                val udp = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    broadcast = true
+                    bind(java.net.InetSocketAddress(TransferUiUtil.DISCOVERY_PORT))
+                }
+                discoverySocket = udp
+                val mode = if (comicRoot != null) "Komik" else "File Lain"
+                val deviceName = Build.MODEL?.ifBlank { "HP Pengirim" } ?: "HP Pengirim"
+                val buf = ByteArray(512)
+
+                while (running.get()) {
+                    val packet = DatagramPacket(buf, buf.size)
+                    try {
+                        udp.receive(packet)
+                    } catch (_: Exception) {
+                        break
+                    }
+                    val msg = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
+                    if (msg == TransferUiUtil.DISCOVER_REQ) {
+                        val reply = "${TransferUiUtil.DISCOVER_ACK}|$deviceName|$port|$mode"
+                            .toByteArray(Charsets.UTF_8)
+                        val resp = DatagramPacket(reply, reply.size, packet.address, packet.port)
+                        try { udp.send(resp) } catch (_: Exception) {}
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { discoverySocket?.close() } catch (_: Exception) {}
+                discoverySocket = null
             }
         }.start()
     }
@@ -133,7 +268,9 @@ private class TransferHttpServer(
     fun stop() {
         running.set(false)
         try { serverSocket?.close() } catch (_: Exception) {}
+        try { discoverySocket?.close() } catch (_: Exception) {}
         serverSocket = null
+        discoverySocket = null
         pool.shutdownNow()
     }
 
@@ -165,6 +302,14 @@ private class TransferHttpServer(
                         val json = if (comicRoot != null) scanComicsJson() else buildDocsJson()
                         sendResponse(s, 200, "application/json; charset=utf-8", json.toString())
                     }
+                    "/cover" -> {
+                        val root = comicRoot ?: return sendResponse(s, 404, "text/plain", "Not comic mode")
+                        val srcEnc = getQueryParam(query, "source") ?: return sendResponse(s, 400, "text/plain", "Missing source")
+                        val mangaEnc = getQueryParam(query, "manga") ?: return sendResponse(s, 400, "text/plain", "Missing manga")
+                        val srcName = URLDecoder.decode(srcEnc, "UTF-8")
+                        val mangaName = URLDecoder.decode(mangaEnc, "UTF-8")
+                        serveCoverThumbnail(s, out, root, srcName, mangaName)
+                    }
                     "/file" -> {
                         if (comicRoot != null) {
                             val relEncoded = getQueryParam(query, "path")
@@ -191,6 +336,113 @@ private class TransferHttpServer(
         return query.split("&").firstOrNull { it.startsWith(prefix) }?.removePrefix(prefix)
     }
 
+    private fun serveCoverThumbnail(
+        socket: Socket,
+        out: BufferedOutputStream,
+        rootDir: UniFile,
+        sourceName: String,
+        mangaName: String
+    ) {
+        if (sourceName.contains("..") || mangaName.contains("..")) {
+            sendResponse(socket, 400, "text/plain", "Invalid name")
+            return
+        }
+        val mangaDir = rootDir.findFile(sourceName)?.findFile(mangaName)
+            ?: return sendResponse(socket, 404, "text/plain", "Not found")
+
+        val rawBytes = extractCoverBytes(mangaDir)
+            ?: return sendResponse(socket, 404, "text/plain", "No cover")
+
+        val thumbBytes = createThumbnailJpeg(rawBytes) ?: rawBytes
+        val headers = buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            append("Content-Type: image/jpeg\r\n")
+            append("Content-Length: ${thumbBytes.size}\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        out.write(headers.toByteArray(Charsets.UTF_8))
+        out.write(thumbBytes)
+        out.flush()
+    }
+
+    private fun extractCoverBytes(mangaDir: UniFile): ByteArray? {
+        val entries = mangaDir.listFiles().orEmpty()
+            .sortedBy { it.name.orEmpty().lowercase() }
+
+        val coverFile = entries.firstOrNull {
+            it.isFile && it.name.orEmpty().substringBeforeLast('.').equals("cover", ignoreCase = true) &&
+                TransferUiUtil.isImageName(it.name.orEmpty())
+        }
+        if (coverFile != null) {
+            return try {
+                coverFile.openInputStream().use { it.readBytes() }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        for (entry in entries) {
+            if (entry.isDirectory) {
+                val firstImg = entry.listFiles().orEmpty()
+                    .filter { it.isFile && TransferUiUtil.isImageName(it.name.orEmpty()) }
+                    .minByOrNull { it.name.orEmpty().lowercase() }
+                if (firstImg != null) {
+                    return try {
+                        firstImg.openInputStream().use { it.readBytes() }
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            }
+        }
+
+        for (entry in entries) {
+            val ext = entry.name.orEmpty().substringAfterLast('.', "").lowercase()
+            if (entry.isFile && ext in setOf("cbz", "zip")) {
+                try {
+                    ZipInputStream(BufferedInputStream(entry.openInputStream())).use { zip ->
+                        var ze = zip.nextEntry
+                        while (ze != null) {
+                            if (!ze.isDirectory && TransferUiUtil.isImageName(ze.name)) {
+                                val bos = ByteArrayOutputStream()
+                                val buf = ByteArray(16 * 1024)
+                                var r: Int
+                                while (zip.read(buf).also { r = it } != -1) {
+                                    bos.write(buf, 0, r)
+                                }
+                                return bos.toByteArray()
+                            }
+                            ze = zip.nextEntry
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return null
+    }
+
+    private fun createThumbnailJpeg(raw: ByteArray): ByteArray? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            var sample = 1
+            while (bounds.outWidth / sample > 240 || bounds.outHeight / sample > 340) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size, opts) ?: return null
+            val bos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 78, bos)
+            bmp.recycle()
+            bos.toByteArray()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun buildBrowserHtml(): String {
         return buildString {
             append("<!DOCTYPE html><html><head><meta charset='utf-8'>")
@@ -204,7 +456,7 @@ private class TransferHttpServer(
                 append("<h2>File yang Dibagikan</h2><ul>")
                 for (doc in sharedDocs) {
                     val safeName = doc.name.replace("<", "&lt;").replace(">", "&gt;")
-                    append("<li style='margin:10px 0'><a href='/file?id=${doc.id}'>$safeName</a> (${LocalIpUtil.formatSize(doc.size)})</li>")
+                    append("<li style='margin:10px 0'><a href='/file?id=${doc.id}'>$safeName</a> (${TransferUiUtil.formatSize(doc.size)})</li>")
                 }
                 append("</ul>")
             }
@@ -374,6 +626,33 @@ private class TransferHttpServer(
 object ComicTransferDialog {
     private val main = Handler(Looper.getMainLooper())
     private var activeServer: TransferHttpServer? = null
+    private val coverCache = LruCache<String, Bitmap>(48)
+    private val coverPool = Executors.newFixedThreadPool(3)
+    private const val PREF_NAME = "comic_transfer_prefs"
+    private const val KEY_LAST_HOST = "last_host"
+
+    private fun AlertDialog.showWithVisibleButtons(): AlertDialog {
+        setOnShowListener {
+            getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(TransferUiUtil.accentBlue)
+            getButton(AlertDialog.BUTTON_NEGATIVE)?.setTextColor(TransferUiUtil.mutedGray)
+            getButton(AlertDialog.BUTTON_NEUTRAL)?.setTextColor(TransferUiUtil.accentBlue)
+        }
+        show()
+        return this
+    }
+
+    private fun saveLastHost(context: Context, host: String) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LAST_HOST, host)
+            .apply()
+    }
+
+    private fun getLastHost(context: Context): String {
+        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LAST_HOST, "")
+            .orEmpty()
+    }
 
     fun show(
         context: Context,
@@ -383,7 +662,7 @@ object ComicTransferDialog {
         val options = arrayOf(
             "Kirim Komik (Server Wi-Fi)",
             "Kirim File Lain (APK, Foto, Video, dll.)",
-            "Terima dari HP Lain"
+            "Terima dari HP Lain (Auto-Deteksi)"
         )
         AlertDialog.Builder(context)
             .setTitle("Transfer Wi-Fi")
@@ -398,11 +677,12 @@ object ComicTransferDialog {
                         }
                     }
                     1 -> onPickOtherFiles()
-                    2 -> startReceiveInput(context, downloadsUriString)
+                    2 -> startReceivePicker(context, downloadsUriString)
                 }
             }
             .setNegativeButton("Batal", null)
-            .show()
+            .create()
+            .showWithVisibleButtons()
     }
 
     fun startSharingPickedUris(context: Context, uris: List<Uri>) {
@@ -442,35 +722,70 @@ object ComicTransferDialog {
         docs: List<SharedDoc>
     ) {
         activeServer?.stop()
-        val server = TransferHttpServer(context.applicationContext, comicRoot, docs, 8080)
+        val server = TransferHttpServer(context.applicationContext, comicRoot, docs, TransferUiUtil.HTTP_PORT)
         activeServer = server
 
-        val statusView = TextView(context).apply {
-            setPadding(48, 32, 48, 16)
-            text = "Menyalakan server..."
-            textSize = 15f
+        val rootLayout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(TransferUiUtil.surfaceBg)
+            setPadding(
+                TransferUiUtil.dp(context, 18),
+                TransferUiUtil.dp(context, 16),
+                TransferUiUtil.dp(context, 18),
+                TransferUiUtil.dp(context, 14)
+            )
         }
 
-        val title = if (comicRoot != null) "Mode Kirim Komik Aktif" else "Kirim ${docs.size} File Aktif"
-        AlertDialog.Builder(context)
-            .setTitle(title)
-            .setView(statusView)
-            .setCancelable(false)
-            .setPositiveButton("Stop Server") { _, _ ->
-                server.stop()
-                activeServer = null
+        val titleView = TextView(context).apply {
+            text = if (comicRoot != null) "Mode Kirim Komik Aktif" else "Kirim ${docs.size} File Aktif"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.titleColor)
+        }
+        val statusView = TextView(context).apply {
+            text = "Menyalakan server & deteksi otomatis..."
+            textSize = 14f
+            setTextColor(TransferUiUtil.titleColor)
+            setPadding(0, TransferUiUtil.dp(context, 10), 0, TransferUiUtil.dp(context, 14))
+        }
+        val stopBtn = TransferUiUtil.makeActionButton(context, "Stop Server", TransferUiUtil.mutedGray)
+
+        rootLayout.addView(titleView)
+        rootLayout.addView(statusView)
+        rootLayout.addView(
+            LinearLayout(context).apply {
+                gravity = Gravity.END
+                addView(stopBtn)
             }
-            .show()
+        )
+
+        val stopServer = {
+            server.stop()
+            if (activeServer === server) activeServer = null
+        }
+
+        val dialog = AlertDialog.Builder(context)
+            .setView(rootLayout)
+            .setCancelable(true)
+            .setOnCancelListener { stopServer() }
+            .create()
+
+        stopBtn.setOnClickListener {
+            stopServer()
+            dialog.dismiss()
+        }
+        dialog.show()
 
         server.start(
             onStarted = { addr ->
                 main.post {
                     statusView.text = if (comicRoot != null) {
-                        "Pastikan kedua HP di Wi-Fi / Hotspot yang sama.\n\n" +
-                            "Ketik alamat ini di HP penerima:\n$addr"
+                        "Siap ditemukan otomatis!\n\n" +
+                            "Di HP penerima cukup buka:\nTransfer Wi-Fi → Terima dari HP Lain\n\n" +
+                            "IP cadangan (manual):\n$addr"
                     } else {
-                        "Pastikan kedua HP di Wi-Fi / Hotspot yang sama.\n\n" +
-                            "Ketik di HP penerima (menu Terima):\n$addr\n\n" +
+                        "Siap ditemukan otomatis!\n\n" +
+                            "Di HP penerima buka:\nTransfer Wi-Fi → Terima dari HP Lain\n\n" +
                             "Atau buka di Chrome HP penerima:\nhttp://$addr"
                     }
                 }
@@ -483,29 +798,212 @@ object ComicTransferDialog {
         )
     }
 
-    private fun startReceiveInput(context: Context, downloadsUriString: String) {
-        val prefix = LocalIpUtil.getLocalIp()?.substringBeforeLast('.')?.plus(".") ?: ""
-        val input = EditText(context).apply {
-            hint = "Contoh: 192.168.43.1:8080"
-            setText(prefix)
-            setSelection(text.length)
-        }
-        val box = LinearLayout(context).apply {
+    private fun startReceivePicker(context: Context, downloadsUriString: String) {
+        val rootLayout = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 24, 48, 0)
-            addView(input)
+            setBackgroundColor(TransferUiUtil.surfaceBg)
+            setPadding(
+                TransferUiUtil.dp(context, 16),
+                TransferUiUtil.dp(context, 16),
+                TransferUiUtil.dp(context, 16),
+                TransferUiUtil.dp(context, 14)
+            )
         }
 
-        AlertDialog.Builder(context)
-            .setTitle("Alamat HP Pengirim")
-            .setMessage("Masukkan IP:Port dari layar HP pengirim.")
-            .setView(box)
-            .setPositiveButton("Hubungkan") { _, _ ->
-                val addr = input.text.toString().trim()
-                if (addr.isNotEmpty()) fetchRemoteList(context, addr, downloadsUriString)
+        val titleView = TextView(context).apply {
+            text = "Cari HP Pengirim"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.titleColor)
+        }
+        val scanStatus = TextView(context).apply {
+            text = "Mencari HP pengirim di Wi-Fi / Hotspot..."
+            textSize = 13f
+            setTextColor(TransferUiUtil.subtitleColor)
+        }
+        val sendersContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val lastHost = getLastHost(context)
+        val fallbackPrefix = TransferUiUtil.getLocalIp()?.substringBeforeLast('.')?.plus(".") ?: ""
+        val input = EditText(context).apply {
+            hint = "Contoh: 192.168.43.1:8080"
+            setText(if (lastHost.isNotEmpty()) lastHost else fallbackPrefix)
+            setTextColor(TransferUiUtil.titleColor)
+            setHintTextColor(TransferUiUtil.subtitleColor)
+            background = TransferUiUtil.roundedBg(Color.WHITE, 8, context, TransferUiUtil.dividerColor)
+            setPadding(
+                TransferUiUtil.dp(context, 12),
+                TransferUiUtil.dp(context, 8),
+                TransferUiUtil.dp(context, 12),
+                TransferUiUtil.dp(context, 8)
+            )
+            setSelection(text.length)
+            isSingleLine = true
+        }
+
+        val manualLabel = TextView(context).apply {
+            text = "Atau masukkan IP manual:"
+            textSize = 12f
+            setTextColor(TransferUiUtil.subtitleColor)
+            setPadding(0, TransferUiUtil.dp(context, 12), 0, TransferUiUtil.dp(context, 6))
+        }
+
+        val rescanBtn = TransferUiUtil.makeActionButton(context, "Cari Ulang", TransferUiUtil.badgeBg, TransferUiUtil.accentBlue)
+        val cancelBtn = TransferUiUtil.makeActionButton(context, "Batal", TransferUiUtil.mutedGray)
+        val connectBtn = TransferUiUtil.makeActionButton(context, "Hubungkan", TransferUiUtil.accentBlue)
+
+        val bottomRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            addView(rescanBtn)
+            addView(
+                cancelBtn,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    leftMargin = TransferUiUtil.dp(context, 6)
+                }
+            )
+            addView(
+                connectBtn,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    leftMargin = TransferUiUtil.dp(context, 6)
+                }
+            )
+        }
+
+        rootLayout.addView(titleView)
+        rootLayout.addView(
+            scanStatus,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = TransferUiUtil.dp(context, 4)
+                bottomMargin = TransferUiUtil.dp(context, 8)
             }
-            .setNegativeButton("Batal", null)
-            .show()
+        )
+        rootLayout.addView(sendersContainer)
+        rootLayout.addView(manualLabel)
+        rootLayout.addView(input)
+        rootLayout.addView(
+            bottomRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = TransferUiUtil.dp(context, 12)
+            }
+        )
+
+        val dialog = AlertDialog.Builder(context)
+            .setView(rootLayout)
+            .setCancelable(true)
+            .create()
+
+        val runScan = {
+            sendersContainer.removeAllViews()
+            scanStatus.text = "Mencari HP pengirim di Wi-Fi / Hotspot..."
+            discoverSendersAsync { found ->
+                if (!dialog.isShowing) return@discoverSendersAsync
+                sendersContainer.removeAllViews()
+                if (found.isEmpty()) {
+                    scanStatus.text = "Belum ketemu. Pastikan Mode Kirim aktif di HP pengirim, lalu tekan Cari Ulang."
+                } else {
+                    scanStatus.text = "Ditemukan ${found.size} HP pengirim — ketuk untuk langsung sambung:"
+                    for (sender in found) {
+                        val card = LinearLayout(context).apply {
+                            orientation = LinearLayout.VERTICAL
+                            background = TransferUiUtil.roundedBg(Color.WHITE, 10, context, TransferUiUtil.accentBlue)
+                            setPadding(
+                                TransferUiUtil.dp(context, 12),
+                                TransferUiUtil.dp(context, 10),
+                                TransferUiUtil.dp(context, 12),
+                                TransferUiUtil.dp(context, 10)
+                            )
+                        }
+                        val nameTv = TextView(context).apply {
+                            text = "${sender.name} (${sender.mode})"
+                            textSize = 14f
+                            setTypeface(typeface, Typeface.BOLD)
+                            setTextColor(TransferUiUtil.accentBlue)
+                        }
+                        val ipTv = TextView(context).apply {
+                            text = sender.hostPort
+                            textSize = 12f
+                            setTextColor(TransferUiUtil.subtitleColor)
+                        }
+                        card.addView(nameTv)
+                        card.addView(ipTv)
+                        card.setOnClickListener {
+                            dialog.dismiss()
+                            fetchRemoteList(context, sender.hostPort, downloadsUriString)
+                        }
+                        sendersContainer.addView(
+                            card,
+                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                bottomMargin = TransferUiUtil.dp(context, 6)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        rescanBtn.setOnClickListener { runScan() }
+        cancelBtn.setOnClickListener { dialog.dismiss() }
+        connectBtn.setOnClickListener {
+            val addr = input.text.toString().trim()
+            if (addr.isNotEmpty()) {
+                dialog.dismiss()
+                fetchRemoteList(context, addr, downloadsUriString)
+            }
+        }
+
+        dialog.show()
+        runScan()
+    }
+
+    private fun discoverSendersAsync(onDone: (List<DiscoveredSender>) -> Unit) {
+        Thread {
+            val found = linkedMapOf<String, DiscoveredSender>()
+            try {
+                DatagramSocket().use { socket ->
+                    socket.broadcast = true
+                    socket.soTimeout = 350
+                    val req = TransferUiUtil.DISCOVER_REQ.toByteArray(Charsets.UTF_8)
+                    val targets = TransferUiUtil.getBroadcastAddresses()
+
+                    // Kirim 2 kali agar lebih andal di hotspot/Wi-Fi
+                    repeat(2) {
+                        for (addr in targets) {
+                            try {
+                                socket.send(DatagramPacket(req, req.size, addr, TransferUiUtil.DISCOVERY_PORT))
+                            } catch (_: Exception) {
+                            }
+                        }
+                        val deadline = System.currentTimeMillis() + 650
+                        val buf = ByteArray(512)
+                        while (System.currentTimeMillis() < deadline) {
+                            val packet = DatagramPacket(buf, buf.size)
+                            try {
+                                socket.receive(packet)
+                                val text = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
+                                if (text.startsWith(TransferUiUtil.DISCOVER_ACK + "|")) {
+                                    val parts = text.split("|")
+                                    val name = parts.getOrNull(1).orEmpty().ifBlank { "HP Pengirim" }
+                                    val port = parts.getOrNull(2)?.toIntOrNull() ?: TransferUiUtil.HTTP_PORT
+                                    val mode = parts.getOrNull(3).orEmpty().ifBlank { "Komik" }
+                                    val ip = packet.address.hostAddress ?: continue
+                                    val hostPort = "$ip:$port"
+                                    found[hostPort] = DiscoveredSender(name, hostPort, mode)
+                                }
+                            } catch (_: SocketTimeoutException) {
+                                break
+                            } catch (_: Exception) {
+                                break
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            main.post { onDone(found.values.toList()) }
+        }.start()
     }
 
     private fun fetchRemoteList(context: Context, hostInput: String, downloadsUriString: String) {
@@ -513,8 +1011,9 @@ object ComicTransferDialog {
         val loading = AlertDialog.Builder(context)
             .setTitle("Menghubungkan...")
             .setMessage("Mengambil daftar dari $host")
-            .setCancelable(false)
-            .show()
+            .setCancelable(true)
+            .create()
+            .showWithVisibleButtons()
 
         Thread {
             try {
@@ -530,6 +1029,7 @@ object ComicTransferDialog {
                     conn.disconnect()
                 }
 
+                saveLastHost(context, host)
                 val root = JSONObject(body)
                 val mode = root.optString("mode", "comics")
 
@@ -565,8 +1065,524 @@ object ComicTransferDialog {
         }.start()
     }
 
+    private fun showMangaPicker(
+        context: Context,
+        host: String,
+        mangaList: List<TransferManga>,
+        rootDir: UniFile
+    ) {
+        val selectedKeys = mutableSetOf<String>()
+        var filtered = mangaList.toList()
+
+        val rootLayout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(TransferUiUtil.surfaceBg)
+            setPadding(
+                TransferUiUtil.dp(context, 14),
+                TransferUiUtil.dp(context, 14),
+                TransferUiUtil.dp(context, 14),
+                TransferUiUtil.dp(context, 12)
+            )
+        }
+
+        val header = TextView(context).apply {
+            text = "Pilih Komik (${mangaList.size})"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.titleColor)
+        }
+        rootLayout.addView(header)
+
+        val searchInput = EditText(context).apply {
+            hint = "Cari judul komik..."
+            textSize = 14f
+            setTextColor(TransferUiUtil.titleColor)
+            setHintTextColor(TransferUiUtil.subtitleColor)
+            background = TransferUiUtil.roundedBg(Color.WHITE, 10, context, TransferUiUtil.dividerColor)
+            setPadding(
+                TransferUiUtil.dp(context, 12),
+                TransferUiUtil.dp(context, 8),
+                TransferUiUtil.dp(context, 12),
+                TransferUiUtil.dp(context, 8)
+            )
+            isSingleLine = true
+        }
+        rootLayout.addView(
+            searchInput,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = TransferUiUtil.dp(context, 8)
+                bottomMargin = TransferUiUtil.dp(context, 8)
+            }
+        )
+
+        val quickRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val selectAllBtn = TransferUiUtil.makeActionButton(context, "Pilih Semua", TransferUiUtil.badgeBg, TransferUiUtil.accentBlue)
+        val clearBtn = TransferUiUtil.makeActionButton(context, "Kosongkan", Color.parseColor("#ECEFF1"), TransferUiUtil.mutedGray)
+        val countText = TextView(context).apply {
+            text = "0 dipilih"
+            textSize = 12f
+            setTextColor(TransferUiUtil.subtitleColor)
+            gravity = Gravity.END
+        }
+        quickRow.addView(selectAllBtn)
+        quickRow.addView(
+            clearBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = TransferUiUtil.dp(context, 6)
+            }
+        )
+        quickRow.addView(countText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        rootLayout.addView(
+            quickRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = TransferUiUtil.dp(context, 8)
+            }
+        )
+
+        val listView = ListView(context).apply {
+            divider = null
+            dividerHeight = TransferUiUtil.dp(context, 8)
+        }
+
+        val nextBtn = TransferUiUtil.makeActionButton(context, "Pilih Chapter", TransferUiUtil.accentBlue)
+        val cancelBtn = TransferUiUtil.makeActionButton(context, "Batal", TransferUiUtil.mutedGray)
+
+        val updateSummary = {
+            countText.text = "${selectedKeys.size} dipilih"
+            nextBtn.text = if (selectedKeys.isEmpty()) "Pilih Chapter" else "Pilih Chapter (${selectedKeys.size})"
+        }
+
+        val adapter = object : BaseAdapter() {
+            override fun getCount(): Int = filtered.size
+            override fun getItem(position: Int): TransferManga = filtered[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val manga = filtered[position]
+                val card = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = TransferUiUtil.roundedBg(TransferUiUtil.cardBg, 10, context, TransferUiUtil.dividerColor)
+                    setPadding(
+                        TransferUiUtil.dp(context, 8),
+                        TransferUiUtil.dp(context, 8),
+                        TransferUiUtil.dp(context, 8),
+                        TransferUiUtil.dp(context, 8)
+                    )
+                }
+
+                val coverView = ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = TransferUiUtil.roundedBg(Color.parseColor("#DDE3EA"), 6, context)
+                }
+                card.addView(coverView, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 46), TransferUiUtil.dp(context, 64)))
+
+                val cacheKey = "$host|${manga.key}"
+                coverView.tag = cacheKey
+                val cached = coverCache.get(cacheKey)
+                if (cached != null) {
+                    coverView.setImageBitmap(cached)
+                } else {
+                    coverView.setImageDrawable(null)
+                    loadCoverAsync(host, manga, cacheKey, coverView)
+                }
+
+                val textCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+                val titleView = TextView(context).apply {
+                    text = manga.name
+                    textSize = 14f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(TransferUiUtil.titleColor)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                val sourceView = TextView(context).apply {
+                    text = manga.source
+                    textSize = 11f
+                    setTextColor(TransferUiUtil.subtitleColor)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                val badgeView = TextView(context).apply {
+                    text = "${manga.chapters.size} ch • ${TransferUiUtil.formatSize(manga.totalBytes)}"
+                    textSize = 11f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(TransferUiUtil.accentBlue)
+                    background = TransferUiUtil.roundedBg(TransferUiUtil.badgeBg, 6, context)
+                    setPadding(
+                        TransferUiUtil.dp(context, 6),
+                        TransferUiUtil.dp(context, 2),
+                        TransferUiUtil.dp(context, 6),
+                        TransferUiUtil.dp(context, 2)
+                    )
+                }
+                textCol.addView(titleView)
+                textCol.addView(sourceView)
+                textCol.addView(
+                    badgeView,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = TransferUiUtil.dp(context, 4)
+                    }
+                )
+
+                card.addView(
+                    textCol,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        leftMargin = TransferUiUtil.dp(context, 10)
+                        rightMargin = TransferUiUtil.dp(context, 6)
+                    }
+                )
+
+                val cb = CheckBox(context).apply {
+                    isChecked = manga.key in selectedKeys
+                    isFocusable = false
+                    isClickable = false
+                }
+                card.addView(cb)
+
+                card.setOnClickListener {
+                    if (manga.key in selectedKeys) selectedKeys.remove(manga.key)
+                    else selectedKeys.add(manga.key)
+                    cb.isChecked = manga.key in selectedKeys
+                    updateSummary()
+                }
+                return card
+            }
+        }
+        listView.adapter = adapter
+
+        val listHeight = (context.resources.displayMetrics.heightPixels * 0.56).toInt()
+        rootLayout.addView(listView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, listHeight))
+
+        val bottomRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            addView(cancelBtn)
+            addView(
+                nextBtn,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    leftMargin = TransferUiUtil.dp(context, 8)
+                }
+            )
+        }
+        rootLayout.addView(
+            bottomRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = TransferUiUtil.dp(context, 10)
+            }
+        )
+
+        searchInput.addTextChangedListener(
+            object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    val q = s?.toString()?.trim()?.lowercase().orEmpty()
+                    filtered = if (q.isEmpty()) mangaList else mangaList.filter {
+                        it.name.lowercase().contains(q) || it.source.lowercase().contains(q)
+                    }
+                    adapter.notifyDataSetChanged()
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            }
+        )
+
+        selectAllBtn.setOnClickListener {
+            filtered.forEach { selectedKeys.add(it.key) }
+            adapter.notifyDataSetChanged()
+            updateSummary()
+        }
+        clearBtn.setOnClickListener {
+            selectedKeys.clear()
+            adapter.notifyDataSetChanged()
+            updateSummary()
+        }
+
+        val dialog = AlertDialog.Builder(context)
+            .setView(rootLayout)
+            .setCancelable(true)
+            .create()
+
+        cancelBtn.setOnClickListener { dialog.dismiss() }
+        nextBtn.setOnClickListener {
+            val selected = mangaList.filter { it.key in selectedKeys }
+            if (selected.isEmpty()) {
+                Toast.makeText(context, "Belum ada komik dipilih.", Toast.LENGTH_SHORT).show()
+            } else {
+                dialog.dismiss()
+                showChapterPicker(context, host, mangaList, selected, rootDir)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun loadCoverAsync(host: String, manga: TransferManga, cacheKey: String, imageView: ImageView) {
+        coverPool.execute {
+            try {
+                val srcEnc = URLEncoder.encode(manga.source, "UTF-8")
+                val mangaEnc = URLEncoder.encode(manga.name, "UTF-8")
+                val conn = (URL("http://$host/cover?source=$srcEnc&manga=$mangaEnc").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 5_000
+                    readTimeout = 8_000
+                    requestMethod = "GET"
+                }
+                if (conn.responseCode == 200) {
+                    val bytes = conn.inputStream.use { it.readBytes() }
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    if (bmp != null) {
+                        coverCache.put(cacheKey, bmp)
+                        main.post {
+                            if (imageView.tag == cacheKey) {
+                                imageView.setImageBitmap(bmp)
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private sealed class ChapterRow {
+        data class Header(val manga: TransferManga) : ChapterRow()
+        data class Item(val chapter: TransferChapter) : ChapterRow()
+    }
+
+    private fun showChapterPicker(
+        context: Context,
+        host: String,
+        allManga: List<TransferManga>,
+        selectedManga: List<TransferManga>,
+        rootDir: UniFile
+    ) {
+        val rows = mutableListOf<ChapterRow>()
+        val allChapters = mutableListOf<TransferChapter>()
+        for (m in selectedManga) {
+            rows.add(ChapterRow.Header(m))
+            for (ch in m.chapters) {
+                rows.add(ChapterRow.Item(ch))
+                allChapters.add(ch)
+            }
+        }
+        val checkedChapters = allChapters.toMutableSet()
+
+        val rootLayout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(TransferUiUtil.surfaceBg)
+            setPadding(
+                TransferUiUtil.dp(context, 14),
+                TransferUiUtil.dp(context, 14),
+                TransferUiUtil.dp(context, 14),
+                TransferUiUtil.dp(context, 12)
+            )
+        }
+
+        val header = TextView(context).apply {
+            text = "Pilih Chapter (${allChapters.size})"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.titleColor)
+        }
+        rootLayout.addView(header)
+
+        val quickRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val selectAllBtn = TransferUiUtil.makeActionButton(context, "Pilih Semua", TransferUiUtil.badgeBg, TransferUiUtil.accentBlue)
+        val clearBtn = TransferUiUtil.makeActionButton(context, "Kosongkan", Color.parseColor("#ECEFF1"), TransferUiUtil.mutedGray)
+        val countText = TextView(context).apply {
+            textSize = 12f
+            setTextColor(TransferUiUtil.subtitleColor)
+            gravity = Gravity.END
+        }
+        quickRow.addView(selectAllBtn)
+        quickRow.addView(
+            clearBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = TransferUiUtil.dp(context, 6)
+            }
+        )
+        quickRow.addView(countText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        rootLayout.addView(
+            quickRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = TransferUiUtil.dp(context, 8)
+                bottomMargin = TransferUiUtil.dp(context, 8)
+            }
+        )
+
+        val downloadBtn = TransferUiUtil.makeActionButton(context, "Unduh", TransferUiUtil.accentBlue)
+        val backBtn = TransferUiUtil.makeActionButton(context, "Kembali", TransferUiUtil.mutedGray)
+
+        val updateSummary = {
+            val totalSize = checkedChapters.sumOf { it.totalBytes }
+            countText.text = "${checkedChapters.size} ch • ${TransferUiUtil.formatSize(totalSize)}"
+            downloadBtn.text = "Unduh (${checkedChapters.size})"
+        }
+        updateSummary()
+
+        val listView = ListView(context).apply {
+            divider = null
+            dividerHeight = TransferUiUtil.dp(context, 6)
+        }
+
+        val adapter = object : BaseAdapter() {
+            override fun getCount(): Int = rows.size
+            override fun getItem(position: Int): ChapterRow = rows[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                return when (val row = rows[position]) {
+                    is ChapterRow.Header -> {
+                        val bar = LinearLayout(context).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setPadding(
+                                TransferUiUtil.dp(context, 4),
+                                TransferUiUtil.dp(context, 10),
+                                TransferUiUtil.dp(context, 4),
+                                TransferUiUtil.dp(context, 2)
+                            )
+                        }
+                        val thumb = ImageView(context).apply {
+                            scaleType = ImageView.ScaleType.CENTER_CROP
+                            background = TransferUiUtil.roundedBg(Color.parseColor("#DDE3EA"), 4, context)
+                        }
+                        val key = "$host|${row.manga.key}"
+                        thumb.tag = key
+                        val bmp = coverCache.get(key)
+                        if (bmp != null) thumb.setImageBitmap(bmp)
+                        else loadCoverAsync(host, row.manga, key, thumb)
+                        bar.addView(thumb, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 26), TransferUiUtil.dp(context, 36)))
+
+                        val tv = TextView(context).apply {
+                            text = row.manga.name
+                            textSize = 13f
+                            setTypeface(typeface, Typeface.BOLD)
+                            setTextColor(TransferUiUtil.accentBlue)
+                            maxLines = 2
+                            ellipsize = TextUtils.TruncateAt.END
+                        }
+                        bar.addView(
+                            tv,
+                            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                leftMargin = TransferUiUtil.dp(context, 8)
+                            }
+                        )
+                        bar
+                    }
+                    is ChapterRow.Item -> {
+                        val ch = row.chapter
+                        val card = LinearLayout(context).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            background = TransferUiUtil.roundedBg(TransferUiUtil.cardBg, 8, context, TransferUiUtil.dividerColor)
+                            setPadding(
+                                TransferUiUtil.dp(context, 12),
+                                TransferUiUtil.dp(context, 9),
+                                TransferUiUtil.dp(context, 8),
+                                TransferUiUtil.dp(context, 9)
+                            )
+                        }
+                        val textCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+                        val nameView = TextView(context).apply {
+                            text = ch.name
+                            textSize = 13f
+                            setTextColor(TransferUiUtil.titleColor)
+                            maxLines = 2
+                            ellipsize = TextUtils.TruncateAt.END
+                        }
+                        val sizeView = TextView(context).apply {
+                            text = "${ch.files.size} file • ${TransferUiUtil.formatSize(ch.totalBytes)}"
+                            textSize = 11f
+                            setTextColor(TransferUiUtil.subtitleColor)
+                        }
+                        textCol.addView(nameView)
+                        textCol.addView(sizeView)
+                        card.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                        val cb = CheckBox(context).apply {
+                            isChecked = ch in checkedChapters
+                            isFocusable = false
+                            isClickable = false
+                        }
+                        card.addView(cb)
+
+                        card.setOnClickListener {
+                            if (ch in checkedChapters) checkedChapters.remove(ch)
+                            else checkedChapters.add(ch)
+                            cb.isChecked = ch in checkedChapters
+                            updateSummary()
+                        }
+                        card
+                    }
+                }
+            }
+        }
+        listView.adapter = adapter
+
+        val listHeight = (context.resources.displayMetrics.heightPixels * 0.56).toInt()
+        rootLayout.addView(listView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, listHeight))
+
+        val bottomRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            addView(backBtn)
+            addView(
+                downloadBtn,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    leftMargin = TransferUiUtil.dp(context, 8)
+                }
+            )
+        }
+        rootLayout.addView(
+            bottomRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = TransferUiUtil.dp(context, 10)
+            }
+        )
+
+        selectAllBtn.setOnClickListener {
+            checkedChapters.clear()
+            checkedChapters.addAll(allChapters)
+            adapter.notifyDataSetChanged()
+            updateSummary()
+        }
+        clearBtn.setOnClickListener {
+            checkedChapters.clear()
+            adapter.notifyDataSetChanged()
+            updateSummary()
+        }
+
+        val dialog = AlertDialog.Builder(context)
+            .setView(rootLayout)
+            .setCancelable(true)
+            .create()
+
+        backBtn.setOnClickListener {
+            dialog.dismiss()
+            showMangaPicker(context, host, allManga, rootDir)
+        }
+        downloadBtn.setOnClickListener {
+            val picked = allChapters.filter { it in checkedChapters }
+            if (picked.isEmpty()) {
+                Toast.makeText(context, "Belum ada chapter dipilih.", Toast.LENGTH_SHORT).show()
+            } else {
+                dialog.dismiss()
+                startComicDownload(context, host, picked, rootDir)
+            }
+        }
+        dialog.show()
+    }
+
     private fun showOtherFilesPicker(context: Context, host: String, docs: List<SharedDoc>) {
-        val labels = docs.map { "${it.name} (${LocalIpUtil.formatSize(it.size)})" }.toTypedArray()
+        val labels = docs.map { "${it.name} (${TransferUiUtil.formatSize(it.size)})" }.toTypedArray()
         val checked = BooleanArray(docs.size) { true }
 
         AlertDialog.Builder(context)
@@ -583,12 +1599,16 @@ object ComicTransferDialog {
                 }
             }
             .setNegativeButton("Batal", null)
-            .show()
+            .create()
+            .showWithVisibleButtons()
     }
 
     private fun downloadOtherFiles(context: Context, host: String, docs: List<SharedDoc>) {
         val cancelled = AtomicBoolean(false)
-        val statusText = TextView(context).apply { text = "Menyiapkan transfer..." }
+        val statusText = TextView(context).apply {
+            text = "Menyiapkan transfer..."
+            setTextColor(TransferUiUtil.titleColor)
+        }
         val progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = 0
@@ -603,10 +1623,11 @@ object ComicTransferDialog {
         val dialog = AlertDialog.Builder(context)
             .setTitle("Mengunduh File")
             .setView(layout)
-            .setCancelable(false)
+            .setCancelable(true)
+            .setOnCancelListener { cancelled.set(true) }
             .setNegativeButton("Batal") { _, _ -> cancelled.set(true) }
             .create()
-        dialog.show()
+            .showWithVisibleButtons()
 
         Thread {
             val total = docs.size
@@ -700,59 +1721,6 @@ object ComicTransferDialog {
         }
     }
 
-    private fun showMangaPicker(
-        context: Context,
-        host: String,
-        mangaList: List<TransferManga>,
-        rootDir: UniFile
-    ) {
-        val titles = mangaList.map { "${it.displayTitle} (${it.chapters.size} ch)" }.toTypedArray()
-        val checked = BooleanArray(mangaList.size)
-
-        AlertDialog.Builder(context)
-            .setTitle("Pilih Komik")
-            .setMultiChoiceItems(titles, checked) { _, which, isChecked ->
-                checked[which] = isChecked
-            }
-            .setPositiveButton("Pilih Chapter") { _, _ ->
-                val selected = mangaList.filterIndexed { i, _ -> checked[i] }
-                if (selected.isEmpty()) {
-                    Toast.makeText(context, "Belum ada komik dipilih.", Toast.LENGTH_SHORT).show()
-                } else {
-                    showChapterPicker(context, host, selected, rootDir)
-                }
-            }
-            .setNegativeButton("Batal", null)
-            .show()
-    }
-
-    private fun showChapterPicker(
-        context: Context,
-        host: String,
-        selectedManga: List<TransferManga>,
-        rootDir: UniFile
-    ) {
-        val allChapters = selectedManga.flatMap { it.chapters }
-        val labels = allChapters.map { "[${it.manga}] ${it.name}" }.toTypedArray()
-        val checked = BooleanArray(allChapters.size) { true }
-
-        AlertDialog.Builder(context)
-            .setTitle("Pilih Chapter (${allChapters.size})")
-            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                checked[which] = isChecked
-            }
-            .setPositiveButton("Unduh") { _, _ ->
-                val picked = allChapters.filterIndexed { i, _ -> checked[i] }
-                if (picked.isEmpty()) {
-                    Toast.makeText(context, "Belum ada chapter dipilih.", Toast.LENGTH_SHORT).show()
-                } else {
-                    startComicDownload(context, host, picked, rootDir)
-                }
-            }
-            .setNegativeButton("Batal", null)
-            .show()
-    }
-
     private fun startComicDownload(
         context: Context,
         host: String,
@@ -760,7 +1728,10 @@ object ComicTransferDialog {
         rootDir: UniFile
     ) {
         val cancelled = AtomicBoolean(false)
-        val statusText = TextView(context).apply { text = "Menyiapkan transfer..." }
+        val statusText = TextView(context).apply {
+            text = "Menyiapkan transfer..."
+            setTextColor(TransferUiUtil.titleColor)
+        }
         val progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = 0
@@ -775,10 +1746,11 @@ object ComicTransferDialog {
         val dialog = AlertDialog.Builder(context)
             .setTitle("Mengunduh Komik")
             .setView(layout)
-            .setCancelable(false)
+            .setCancelable(true)
+            .setOnCancelListener { cancelled.set(true) }
             .setNegativeButton("Batal") { _, _ -> cancelled.set(true) }
             .create()
-        dialog.show()
+            .showWithVisibleButtons()
 
         Thread {
             val allFiles = chapters.flatMap { it.files }
@@ -899,6 +1871,6 @@ object ComicTransferDialog {
             .removePrefix("http://")
             .removePrefix("https://")
             .trimEnd('/')
-        return if (":" in trimmed) trimmed else "$trimmed:8080"
+        return if (":" in trimmed) trimmed else "$trimmed:${TransferUiUtil.HTTP_PORT}"
     }
 }
