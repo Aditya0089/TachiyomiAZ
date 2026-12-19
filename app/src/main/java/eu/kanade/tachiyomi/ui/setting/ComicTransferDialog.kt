@@ -66,6 +66,11 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipInputStream
 
+private data class TransferSource(
+    val name: String,
+    val mangaCount: Int
+)
+
 private data class TransferFile(
     val relPath: String,
     val size: Long
@@ -251,7 +256,6 @@ private class TransferHttpServer(
     private val running = AtomicBoolean(false)
     private val pool = Executors.newCachedThreadPool()
 
-    // Peta judul komik -> objek Manga dari database Tachiyomi (untuk sampul asli di CoverCache)
     private val mangaCoverIndex: Map<String, Manga> by lazy {
         if (comicRoot == null) return@lazy emptyMap()
         try {
@@ -354,7 +358,7 @@ private class TransferHttpServer(
     private fun handleClient(socket: Socket) {
         socket.use { s ->
             try {
-                s.soTimeout = 30_000
+                s.soTimeout = 90_000
                 val reader = BufferedReader(InputStreamReader(s.getInputStream()))
                 val requestLine = reader.readLine() ?: return
                 while (true) {
@@ -375,8 +379,19 @@ private class TransferHttpServer(
 
                 when (path) {
                     "/" -> sendResponse(s, 200, "text/html; charset=utf-8", buildBrowserHtml())
+                    "/sources" -> {
+                        val json = if (comicRoot != null) scanSourcesJson() else buildDocsJson()
+                        sendResponse(s, 200, "application/json; charset=utf-8", json.toString())
+                    }
                     "/list" -> {
-                        val json = if (comicRoot != null) scanComicsJson() else buildDocsJson()
+                        val json = if (comicRoot != null) {
+                            val srcFilter = getQueryParam(query, "source")?.let {
+                                URLDecoder.decode(it, "UTF-8")
+                            }
+                            scanComicsJson(srcFilter)
+                        } else {
+                            buildDocsJson()
+                        }
                         sendResponse(s, 200, "application/json; charset=utf-8", json.toString())
                     }
                     "/cover" -> {
@@ -413,6 +428,30 @@ private class TransferHttpServer(
         return query.split("&").firstOrNull { it.startsWith(prefix) }?.removePrefix(prefix)
     }
 
+    // Ringan: hanya baca daftar folder sumber + hitung jumlah folder komik
+    private fun scanSourcesJson(): JSONObject {
+        val rootDir = comicRoot ?: return JSONObject().put("mode", "comics").put("sources", JSONArray())
+        val arr = JSONArray()
+        val sourceDirs = rootDir.listFiles().orEmpty()
+            .filter { it.isDirectory && !it.name.isNullOrEmpty() }
+            .sortedBy { it.name.orEmpty().lowercase() }
+
+        for (srcDir in sourceDirs) {
+            val srcName = srcDir.name ?: continue
+            val mangaCount = srcDir.listFiles().orEmpty().count { it.isDirectory && !it.name.isNullOrEmpty() }
+            if (mangaCount > 0) {
+                arr.put(
+                    JSONObject()
+                        .put("name", srcName)
+                        .put("count", mangaCount)
+                )
+            }
+        }
+        return JSONObject()
+            .put("mode", "comics")
+            .put("sources", arr)
+    }
+
     private fun findRealCoverBytes(mangaDirName: String): ByteArray? {
         val cache = coverCache ?: return null
         val matched = mangaCoverIndex[mangaDirName.lowercase()]
@@ -443,9 +482,7 @@ private class TransferHttpServer(
             return
         }
 
-        // 1. Prioritas utama: sampul ASLI dari CoverCache Tachiyomi (termasuk custom cover)
         val rawBytes = findRealCoverBytes(mangaName)
-            // 2. Fallback: file cover / halaman pertama chapter
             ?: rootDir.findFile(sourceName)?.findFile(mangaName)?.let { extractCoverBytesFromFolder(it) }
             ?: return sendResponse(socket, 404, "text/plain", "No cover")
 
@@ -637,12 +674,17 @@ private class TransferHttpServer(
         out.flush()
     }
 
-    private fun scanComicsJson(): JSONObject {
+    // Jika sourceFilter diisi, HANYA pindai 1 folder sumber tersebut agar ringan & anti-timeout
+    private fun scanComicsJson(sourceFilter: String? = null): JSONObject {
         val rootDir = comicRoot ?: return JSONObject().put("mode", "comics").put("manga", JSONArray())
         val mangaArray = JSONArray()
-        val sourceDirs = rootDir.listFiles().orEmpty()
-            .filter { it.isDirectory && !it.name.isNullOrEmpty() }
-            .sortedBy { it.name.orEmpty().lowercase() }
+        val sourceDirs = if (!sourceFilter.isNullOrEmpty()) {
+            listOfNotNull(rootDir.findFile(sourceFilter)?.takeIf { it.isDirectory })
+        } else {
+            rootDir.listFiles().orEmpty()
+                .filter { it.isDirectory && !it.name.isNullOrEmpty() }
+                .sortedBy { it.name.orEmpty().lowercase() }
+        }
 
         for (sourceDir in sourceDirs) {
             val sourceName = sourceDir.name ?: continue
@@ -1027,7 +1069,7 @@ object ComicTransferDialog {
                         card.addView(ipTv)
                         card.setOnClickListener {
                             dialog.dismiss()
-                            fetchRemoteList(context, sender.hostPort, downloadsUriString)
+                            fetchRemoteSources(context, sender.hostPort, downloadsUriString)
                         }
                         sendersContainer.addView(
                             card,
@@ -1046,7 +1088,7 @@ object ComicTransferDialog {
             val addr = input.text.toString().trim()
             if (addr.isNotEmpty()) {
                 dialog.dismiss()
-                fetchRemoteList(context, addr, downloadsUriString)
+                fetchRemoteSources(context, addr, downloadsUriString)
             }
         }
 
@@ -1101,24 +1143,35 @@ object ComicTransferDialog {
         }.start()
     }
 
-    private fun fetchRemoteList(context: Context, hostInput: String, downloadsUriString: String) {
+    // Tahap 1 ringan: ambil daftar pustaka/sumber saja (/sources), tidak memuat semua chapter sekaligus
+    private fun fetchRemoteSources(context: Context, hostInput: String, downloadsUriString: String) {
         val host = normalizeHost(hostInput)
         val loading = AlertDialog.Builder(context)
             .setTitle("Menghubungkan...")
-            .setMessage("Mengambil daftar dari $host")
+            .setMessage("Memuat daftar pustaka dari $host")
             .setCancelable(true)
             .create()
             .showWithVisibleButtons()
 
         Thread {
             try {
-                val conn = (URL("http://$host/list").openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 8_000
+                val conn = (URL("http://$host/sources").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 10_000
                     readTimeout = 30_000
                     requestMethod = "GET"
                 }
+                val code = conn.responseCode
+                if (code == 404) {
+                    // Fallback jika HP pengirim masih memakai APK versi lama
+                    conn.disconnect()
+                    main.post {
+                        loading.dismiss()
+                        fetchMangaForSource(context, host, null, emptyList(), downloadsUriString)
+                    }
+                    return@Thread
+                }
                 val body = try {
-                    if (conn.responseCode != 200) throw IllegalStateException("HTTP ${conn.responseCode}")
+                    if (code != 200) throw IllegalStateException("HTTP $code")
                     conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 } finally {
                     conn.disconnect()
@@ -1138,16 +1191,13 @@ object ComicTransferDialog {
                             showOtherFilesPicker(context, host, docs)
                         }
                     } else {
-                        val rootDir = UniFile.fromUri(context, Uri.parse(downloadsUriString))
-                        if (rootDir == null || !rootDir.exists()) {
-                            Toast.makeText(context, "Folder download lokal tidak ditemukan.", Toast.LENGTH_LONG).show()
-                            return@post
-                        }
-                        val mangaList = parseMangaList(root)
-                        if (mangaList.isEmpty()) {
+                        val sources = parseSources(root)
+                        if (sources.isEmpty()) {
                             Toast.makeText(context, "Folder download pengirim kosong.", Toast.LENGTH_LONG).show()
+                        } else if (sources.size == 1) {
+                            fetchMangaForSource(context, host, sources.first().name, sources, downloadsUriString)
                         } else {
-                            showMangaPicker(context, host, mangaList, rootDir)
+                            showSourcePicker(context, host, sources, downloadsUriString)
                         }
                     }
                 }
@@ -1160,11 +1210,175 @@ object ComicTransferDialog {
         }.start()
     }
 
-    // Tampilan 3 GRID seperti Pustaka Tachiyomi + sampul asli + centang jelas
+    private fun showSourcePicker(
+        context: Context,
+        host: String,
+        sources: List<TransferSource>,
+        downloadsUriString: String
+    ) {
+        val rootLayout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(TransferUiUtil.surfaceBg)
+            setPadding(
+                TransferUiUtil.dp(context, 16),
+                TransferUiUtil.dp(context, 16),
+                TransferUiUtil.dp(context, 16),
+                TransferUiUtil.dp(context, 14)
+            )
+        }
+
+        val header = TextView(context).apply {
+            text = "Pilih Pustaka / Sumber"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.titleColor)
+        }
+        val subtitle = TextView(context).apply {
+            text = "Pilih salah satu sumber agar memuat lebih cepat & ringan:"
+            textSize = 12f
+            setTextColor(TransferUiUtil.subtitleColor)
+            setPadding(0, TransferUiUtil.dp(context, 4), 0, TransferUiUtil.dp(context, 10))
+        }
+        rootLayout.addView(header)
+        rootLayout.addView(subtitle)
+
+        val cancelBtn = TransferUiUtil.makeActionButton(context, "Batal", TransferUiUtil.mutedGray)
+        val dialog = AlertDialog.Builder(context)
+            .setView(rootLayout)
+            .setCancelable(true)
+            .create()
+
+        for (src in sources) {
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = TransferUiUtil.roundedBg(Color.WHITE, 10, context, TransferUiUtil.accentBlue, 1)
+                setPadding(
+                    TransferUiUtil.dp(context, 14),
+                    TransferUiUtil.dp(context, 12),
+                    TransferUiUtil.dp(context, 14),
+                    TransferUiUtil.dp(context, 12)
+                )
+            }
+            val nameTv = TextView(context).apply {
+                text = src.name
+                textSize = 14f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(TransferUiUtil.titleColor)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val countBadge = TextView(context).apply {
+                text = "${src.mangaCount} komik"
+                textSize = 11f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(TransferUiUtil.accentBlue)
+                background = TransferUiUtil.roundedBg(TransferUiUtil.badgeBg, 6, context)
+                setPadding(
+                    TransferUiUtil.dp(context, 8),
+                    TransferUiUtil.dp(context, 3),
+                    TransferUiUtil.dp(context, 8),
+                    TransferUiUtil.dp(context, 3)
+                )
+            }
+            card.addView(nameTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            card.addView(
+                countBadge,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    leftMargin = TransferUiUtil.dp(context, 8)
+                }
+            )
+            card.setOnClickListener {
+                dialog.dismiss()
+                fetchMangaForSource(context, host, src.name, sources, downloadsUriString)
+            }
+            rootLayout.addView(
+                card,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = TransferUiUtil.dp(context, 8)
+                }
+            )
+        }
+
+        rootLayout.addView(
+            LinearLayout(context).apply {
+                gravity = Gravity.END
+                addView(cancelBtn)
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = TransferUiUtil.dp(context, 4)
+            }
+        )
+        cancelBtn.setOnClickListener { dialog.dismiss() }
+        dialog.show()
+    }
+
+    // Tahap 2: muat komik untuk 1 sumber terpilih saja
+    private fun fetchMangaForSource(
+        context: Context,
+        host: String,
+        sourceName: String?,
+        allSources: List<TransferSource>,
+        downloadsUriString: String
+    ) {
+        val label = sourceName ?: "semua sumber"
+        val loading = AlertDialog.Builder(context)
+            .setTitle("Memuat Komik...")
+            .setMessage("Membaca pustaka $label")
+            .setCancelable(true)
+            .create()
+            .showWithVisibleButtons()
+
+        Thread {
+            try {
+                val urlStr = if (!sourceName.isNullOrEmpty()) {
+                    "http://$host/list?source=${URLEncoder.encode(sourceName, "UTF-8")}"
+                } else {
+                    "http://$host/list"
+                }
+                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 10_000
+                    readTimeout = 90_000
+                    requestMethod = "GET"
+                }
+                val body = try {
+                    if (conn.responseCode != 200) throw IllegalStateException("HTTP ${conn.responseCode}")
+                    conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                } finally {
+                    conn.disconnect()
+                }
+
+                val root = JSONObject(body)
+                val mangaList = parseMangaList(root)
+                main.post {
+                    loading.dismiss()
+                    val rootDir = UniFile.fromUri(context, Uri.parse(downloadsUriString))
+                    if (rootDir == null || !rootDir.exists()) {
+                        Toast.makeText(context, "Folder download lokal tidak ditemukan.", Toast.LENGTH_LONG).show()
+                        return@post
+                    }
+                    if (mangaList.isEmpty()) {
+                        Toast.makeText(context, "Tidak ada komik di pustaka ini.", Toast.LENGTH_LONG).show()
+                    } else {
+                        showMangaPicker(context, host, mangaList, sourceName, allSources, downloadsUriString, rootDir)
+                    }
+                }
+            } catch (e: Exception) {
+                main.post {
+                    loading.dismiss()
+                    Toast.makeText(context, "Gagal memuat $label: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
     private fun showMangaPicker(
         context: Context,
         host: String,
         mangaList: List<TransferManga>,
+        sourceName: String?,
+        allSources: List<TransferSource>,
+        downloadsUriString: String,
         rootDir: UniFile
     ) {
         val selectedKeys = mutableSetOf<String>()
@@ -1182,10 +1396,12 @@ object ComicTransferDialog {
         }
 
         val header = TextView(context).apply {
-            text = "Pilih Komik (${mangaList.size})"
-            textSize = 18f
+            text = if (!sourceName.isNullOrEmpty()) "$sourceName (${mangaList.size})" else "Pilih Komik (${mangaList.size})"
+            textSize = 16f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(TransferUiUtil.titleColor)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
         rootLayout.addView(header)
 
@@ -1248,7 +1464,8 @@ object ComicTransferDialog {
         }
 
         val nextBtn = TransferUiUtil.makeActionButton(context, "Pilih Chapter", TransferUiUtil.accentBlue)
-        val cancelBtn = TransferUiUtil.makeActionButton(context, "Batal", TransferUiUtil.mutedGray)
+        val backLabel = if (allSources.size > 1) "Ganti Sumber" else "Batal"
+        val cancelBtn = TransferUiUtil.makeActionButton(context, backLabel, TransferUiUtil.mutedGray)
 
         val updateSummary = {
             countText.text = "${selectedKeys.size} dipilih"
@@ -1298,7 +1515,6 @@ object ComicTransferDialog {
                     loadCoverAsync(host, manga, cacheKey, coverView)
                 }
 
-                // Overlay gradien gelap di bawah agar judul putih terbaca jelas
                 val gradientOverlay = View(context).apply {
                     background = TransferUiUtil.makeBottomGradient()
                     layoutParams = FrameLayout.LayoutParams(
@@ -1309,7 +1525,6 @@ object ComicTransferDialog {
                 }
                 frame.addView(gradientOverlay)
 
-                // Judul komik di bagian bawah sampul
                 val titleView = TextView(context).apply {
                     text = manga.name
                     textSize = 11f
@@ -1331,7 +1546,6 @@ object ComicTransferDialog {
                 }
                 frame.addView(titleView)
 
-                // Badge jumlah chapter di pojok kiri atas
                 val chBadge = TextView(context).apply {
                     text = "${manga.chapters.size} ch"
                     textSize = 10f
@@ -1355,7 +1569,6 @@ object ComicTransferDialog {
                 }
                 frame.addView(chBadge)
 
-                // Kotak centang kontras tinggi di pojok kanan atas
                 val checkBadge = TransferUiUtil.makeCheckBadge(context, isSelected, 22)
                 checkBadge.layoutParams = FrameLayout.LayoutParams(
                     TransferUiUtil.dp(context, 22),
@@ -1445,14 +1658,19 @@ object ComicTransferDialog {
             .setCancelable(true)
             .create()
 
-        cancelBtn.setOnClickListener { dialog.dismiss() }
+        cancelBtn.setOnClickListener {
+            dialog.dismiss()
+            if (allSources.size > 1) {
+                showSourcePicker(context, host, allSources, downloadsUriString)
+            }
+        }
         nextBtn.setOnClickListener {
             val selected = mangaList.filter { it.key in selectedKeys }
             if (selected.isEmpty()) {
                 Toast.makeText(context, "Belum ada komik dipilih.", Toast.LENGTH_SHORT).show()
             } else {
                 dialog.dismiss()
-                showChapterPicker(context, host, mangaList, selected, rootDir)
+                showChapterPicker(context, host, mangaList, selected, sourceName, allSources, downloadsUriString, rootDir)
             }
         }
         dialog.show()
@@ -1496,6 +1714,9 @@ object ComicTransferDialog {
         host: String,
         allManga: List<TransferManga>,
         selectedManga: List<TransferManga>,
+        sourceName: String?,
+        allSources: List<TransferSource>,
+        downloadsUriString: String,
         rootDir: UniFile
     ) {
         val rows = mutableListOf<ChapterRow>()
@@ -1730,7 +1951,7 @@ object ComicTransferDialog {
 
         backBtn.setOnClickListener {
             dialog.dismiss()
-            showMangaPicker(context, host, allManga, rootDir)
+            showMangaPicker(context, host, allManga, sourceName, allSources, downloadsUriString, rootDir)
         }
         downloadBtn.setOnClickListener {
             val picked = allChapters.filter { it in checkedChapters }
@@ -1923,6 +2144,7 @@ object ComicTransferDialog {
             val total = docs.size
             var ok = 0
             var fail = 0
+            var lastErr = ""
             val buffer = ByteArray(64 * 1024)
 
             for ((idx, doc) in docs.withIndex()) {
@@ -1936,10 +2158,11 @@ object ComicTransferDialog {
                 try {
                     val conn = (URL("http://$host/file?id=${doc.id}").openConnection() as HttpURLConnection).apply {
                         connectTimeout = 10_000
-                        readTimeout = 30_000
+                        readTimeout = 60_000
                         requestMethod = "GET"
                     }
                     if (conn.responseCode != 200) {
+                        lastErr = "HTTP ${conn.responseCode}"
                         fail++
                         conn.disconnect()
                         continue
@@ -1950,17 +2173,19 @@ object ComicTransferDialog {
                     }
                     conn.disconnect()
                     if (!cancelled.get()) ok++
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    lastErr = e.message ?: e.javaClass.simpleName
                     fail++
                 }
             }
 
             main.post {
                 dialog.dismiss()
+                val errSuffix = if (fail > 0 && lastErr.isNotEmpty()) "\nError: $lastErr" else ""
                 val msg = if (cancelled.get()) {
-                    "Transfer dibatalkan. Berhasil: $ok, Gagal: $fail"
+                    "Transfer dibatalkan. Berhasil: $ok, Gagal: $fail$errSuffix"
                 } else {
-                    "Selesai! Tersimpan di Download/TachiyomiTransfer ($ok berhasil, $fail gagal)."
+                    "Selesai! Tersimpan di Download/TachiyomiTransfer ($ok berhasil, $fail gagal).$errSuffix"
                 }
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             }
@@ -1969,11 +2194,12 @@ object ComicTransferDialog {
 
     private fun saveToPublicDownloads(
         context: Context,
-        fileName: String,
+        rawFileName: String,
         input: java.io.InputStream,
         buffer: ByteArray,
         cancelled: AtomicBoolean
     ) {
+        val fileName = rawFileName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "file_transfer" }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
@@ -2075,7 +2301,7 @@ object ComicTransferDialog {
                     val encoded = URLEncoder.encode(rf.relPath, "UTF-8")
                     val conn = (URL("http://$host/file?path=$encoded").openConnection() as HttpURLConnection).apply {
                         connectTimeout = 10_000
-                        readTimeout = 30_000
+                        readTimeout = 60_000
                         requestMethod = "GET"
                     }
 
@@ -2120,6 +2346,16 @@ object ComicTransferDialog {
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             }
         }.start()
+    }
+
+    private fun parseSources(root: JSONObject): List<TransferSource> {
+        val arr = root.optJSONArray("sources") ?: return emptyList()
+        val result = mutableListOf<TransferSource>()
+        for (i in 0 until arr.length()) {
+            val s = arr.getJSONObject(i)
+            result.add(TransferSource(s.getString("name"), s.optInt("count", 0)))
+        }
+        return result
     }
 
     private fun parseSharedDocs(root: JSONObject): List<SharedDoc> {
