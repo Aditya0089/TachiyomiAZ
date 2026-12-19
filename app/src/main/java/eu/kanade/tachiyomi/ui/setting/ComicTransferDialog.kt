@@ -24,8 +24,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.GridView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -33,8 +34,14 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import com.hippo.unifile.UniFile
+import eu.kanade.tachiyomi.data.cache.CoverCache
+import eu.kanade.tachiyomi.data.database.DatabaseHelper
+import eu.kanade.tachiyomi.data.database.models.Manga
+import eu.kanade.tachiyomi.util.storage.DiskUtil
 import org.json.JSONArray
 import org.json.JSONObject
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.BufferedReader
@@ -47,6 +54,7 @@ import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
@@ -107,18 +115,55 @@ private object TransferUiUtil {
     val titleColor = Color.parseColor("#1F2937")
     val subtitleColor = Color.parseColor("#6B7280")
     val badgeBg = Color.parseColor("#E3F2FD")
-    val dividerColor = Color.parseColor("#E5E7EB")
+    val dividerColor = Color.parseColor("#CBD5E1")
+    val uncheckedBorder = Color.parseColor("#64748B")
 
     fun dp(context: Context, value: Int): Int {
         return (value * context.resources.displayMetrics.density).toInt()
     }
 
-    fun roundedBg(color: Int, radiusDp: Int, context: Context, strokeColor: Int? = null): GradientDrawable {
+    fun roundedBg(
+        color: Int,
+        radiusDp: Int,
+        context: Context,
+        strokeColor: Int? = null,
+        strokeWidthDp: Int = 1
+    ): GradientDrawable {
         return GradientDrawable().apply {
             setColor(color)
             cornerRadius = dp(context, radiusDp).toFloat()
-            if (strokeColor != null) setStroke(dp(context, 1), strokeColor)
+            if (strokeColor != null) setStroke(dp(context, strokeWidthDp), strokeColor)
         }
+    }
+
+    fun makeCheckBadge(context: Context, checked: Boolean, sizeDp: Int = 24): TextView {
+        return TextView(context).apply {
+            val px = dp(context, sizeDp)
+            layoutParams = ViewGroup.LayoutParams(px, px)
+            gravity = Gravity.CENTER
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            if (checked) {
+                text = "✓"
+                setTextColor(Color.WHITE)
+                background = roundedBg(accentBlue, sizeDp / 2, context, Color.WHITE, 1)
+            } else {
+                text = ""
+                setTextColor(Color.TRANSPARENT)
+                background = roundedBg(Color.parseColor("#E6FFFFFF"), sizeDp / 2, context, uncheckedBorder, 2)
+            }
+        }
+    }
+
+    fun makeBottomGradient(): GradientDrawable {
+        return GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(
+                Color.TRANSPARENT,
+                Color.parseColor("#99000000"),
+                Color.parseColor("#E6000000")
+            )
+        )
     }
 
     fun makeActionButton(context: Context, label: String, bgColor: Int, textColor: Int = Color.WHITE): Button {
@@ -133,6 +178,10 @@ private object TransferUiUtil {
             minHeight = dp(context, 38)
             minimumHeight = dp(context, 38)
         }
+    }
+
+    fun normalizeMatchKey(raw: String): String {
+        return raw.lowercase().replace(Regex("[^a-z0-9]"), "")
     }
 
     fun getLocalIp(): String? {
@@ -202,6 +251,34 @@ private class TransferHttpServer(
     private val running = AtomicBoolean(false)
     private val pool = Executors.newCachedThreadPool()
 
+    // Peta judul komik -> objek Manga dari database Tachiyomi (untuk sampul asli di CoverCache)
+    private val mangaCoverIndex: Map<String, Manga> by lazy {
+        if (comicRoot == null) return@lazy emptyMap()
+        try {
+            val db: DatabaseHelper = Injekt.get()
+            val all = db.getMangas()
+            val map = HashMap<String, Manga>(all.size * 2)
+            for (m in all) {
+                val safeTitle = DiskUtil.buildValidFilename(m.title)
+                map[safeTitle.lowercase()] = m
+                map[m.title.lowercase()] = m
+                map[TransferUiUtil.normalizeMatchKey(safeTitle)] = m
+                map[TransferUiUtil.normalizeMatchKey(m.title)] = m
+            }
+            map
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private val coverCache: CoverCache? by lazy {
+        try {
+            Injekt.get<CoverCache>()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun start(onStarted: (String) -> Unit, onError: (Exception) -> Unit) {
         if (running.getAndSet(true)) return
         startDiscoveryResponder()
@@ -235,7 +312,7 @@ private class TransferHttpServer(
                 val udp = DatagramSocket(null).apply {
                     reuseAddress = true
                     broadcast = true
-                    bind(java.net.InetSocketAddress(TransferUiUtil.DISCOVERY_PORT))
+                    bind(InetSocketAddress(TransferUiUtil.DISCOVERY_PORT))
                 }
                 discoverySocket = udp
                 val mode = if (comicRoot != null) "Komik" else "File Lain"
@@ -336,6 +413,24 @@ private class TransferHttpServer(
         return query.split("&").firstOrNull { it.startsWith(prefix) }?.removePrefix(prefix)
     }
 
+    private fun findRealCoverBytes(mangaDirName: String): ByteArray? {
+        val cache = coverCache ?: return null
+        val matched = mangaCoverIndex[mangaDirName.lowercase()]
+            ?: mangaCoverIndex[TransferUiUtil.normalizeMatchKey(mangaDirName)]
+            ?: return null
+
+        val customFile = try { cache.getCustomCoverFile(matched) } catch (_: Exception) { null }
+        if (customFile != null && customFile.isFile && customFile.length() > 0) {
+            return try { customFile.readBytes() } catch (_: Exception) { null }
+        }
+
+        val normalFile = try { cache.getCoverFile(matched) } catch (_: Exception) { null }
+        if (normalFile != null && normalFile.isFile && normalFile.length() > 0) {
+            return try { normalFile.readBytes() } catch (_: Exception) { null }
+        }
+        return null
+    }
+
     private fun serveCoverThumbnail(
         socket: Socket,
         out: BufferedOutputStream,
@@ -347,10 +442,11 @@ private class TransferHttpServer(
             sendResponse(socket, 400, "text/plain", "Invalid name")
             return
         }
-        val mangaDir = rootDir.findFile(sourceName)?.findFile(mangaName)
-            ?: return sendResponse(socket, 404, "text/plain", "Not found")
 
-        val rawBytes = extractCoverBytes(mangaDir)
+        // 1. Prioritas utama: sampul ASLI dari CoverCache Tachiyomi (termasuk custom cover)
+        val rawBytes = findRealCoverBytes(mangaName)
+            // 2. Fallback: file cover / halaman pertama chapter
+            ?: rootDir.findFile(sourceName)?.findFile(mangaName)?.let { extractCoverBytesFromFolder(it) }
             ?: return sendResponse(socket, 404, "text/plain", "No cover")
 
         val thumbBytes = createThumbnailJpeg(rawBytes) ?: rawBytes
@@ -365,7 +461,7 @@ private class TransferHttpServer(
         out.flush()
     }
 
-    private fun extractCoverBytes(mangaDir: UniFile): ByteArray? {
+    private fun extractCoverBytesFromFolder(mangaDir: UniFile): ByteArray? {
         val entries = mangaDir.listFiles().orEmpty()
             .sortedBy { it.name.orEmpty().lowercase() }
 
@@ -429,13 +525,13 @@ private class TransferHttpServer(
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
             var sample = 1
-            while (bounds.outWidth / sample > 240 || bounds.outHeight / sample > 340) {
+            while (bounds.outWidth / sample > 260 || bounds.outHeight / sample > 360) {
                 sample *= 2
             }
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
             val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size, opts) ?: return null
             val bos = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, 78, bos)
+            bmp.compress(Bitmap.CompressFormat.JPEG, 82, bos)
             bmp.recycle()
             bos.toByteArray()
         } catch (_: Exception) {
@@ -626,8 +722,8 @@ private class TransferHttpServer(
 object ComicTransferDialog {
     private val main = Handler(Looper.getMainLooper())
     private var activeServer: TransferHttpServer? = null
-    private val coverCache = LruCache<String, Bitmap>(48)
-    private val coverPool = Executors.newFixedThreadPool(3)
+    private val coverCache = LruCache<String, Bitmap>(64)
+    private val coverPool = Executors.newFixedThreadPool(4)
     private const val PREF_NAME = "comic_transfer_prefs"
     private const val KEY_LAST_HOST = "last_host"
 
@@ -908,7 +1004,7 @@ object ComicTransferDialog {
                     for (sender in found) {
                         val card = LinearLayout(context).apply {
                             orientation = LinearLayout.VERTICAL
-                            background = TransferUiUtil.roundedBg(Color.WHITE, 10, context, TransferUiUtil.accentBlue)
+                            background = TransferUiUtil.roundedBg(Color.WHITE, 10, context, TransferUiUtil.accentBlue, 2)
                             setPadding(
                                 TransferUiUtil.dp(context, 12),
                                 TransferUiUtil.dp(context, 10),
@@ -968,7 +1064,6 @@ object ComicTransferDialog {
                     val req = TransferUiUtil.DISCOVER_REQ.toByteArray(Charsets.UTF_8)
                     val targets = TransferUiUtil.getBroadcastAddresses()
 
-                    // Kirim 2 kali agar lebih andal di hotspot/Wi-Fi
                     repeat(2) {
                         for (addr in targets) {
                             try {
@@ -1065,6 +1160,7 @@ object ComicTransferDialog {
         }.start()
     }
 
+    // Tampilan 3 GRID seperti Pustaka Tachiyomi + sampul asli + centang jelas
     private fun showMangaPicker(
         context: Context,
         host: String,
@@ -1078,10 +1174,10 @@ object ComicTransferDialog {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(TransferUiUtil.surfaceBg)
             setPadding(
-                TransferUiUtil.dp(context, 14),
-                TransferUiUtil.dp(context, 14),
-                TransferUiUtil.dp(context, 14),
-                TransferUiUtil.dp(context, 12)
+                TransferUiUtil.dp(context, 12),
+                TransferUiUtil.dp(context, 12),
+                TransferUiUtil.dp(context, 12),
+                TransferUiUtil.dp(context, 10)
             )
         }
 
@@ -1124,6 +1220,7 @@ object ComicTransferDialog {
         val countText = TextView(context).apply {
             text = "0 dipilih"
             textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
             setTextColor(TransferUiUtil.subtitleColor)
             gravity = Gravity.END
         }
@@ -1142,9 +1239,12 @@ object ComicTransferDialog {
             }
         )
 
-        val listView = ListView(context).apply {
-            divider = null
-            dividerHeight = TransferUiUtil.dp(context, 8)
+        val gridView = GridView(context).apply {
+            numColumns = 3
+            horizontalSpacing = TransferUiUtil.dp(context, 6)
+            verticalSpacing = TransferUiUtil.dp(context, 8)
+            stretchMode = GridView.STRETCH_COLUMN_WIDTH
+            isVerticalScrollBarEnabled = true
         }
 
         val nextBtn = TransferUiUtil.makeActionButton(context, "Pilih Chapter", TransferUiUtil.accentBlue)
@@ -1162,23 +1262,31 @@ object ComicTransferDialog {
 
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val manga = filtered[position]
-                val card = LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    background = TransferUiUtil.roundedBg(TransferUiUtil.cardBg, 10, context, TransferUiUtil.dividerColor)
-                    setPadding(
-                        TransferUiUtil.dp(context, 8),
-                        TransferUiUtil.dp(context, 8),
-                        TransferUiUtil.dp(context, 8),
-                        TransferUiUtil.dp(context, 8)
+                val isSelected = manga.key in selectedKeys
+
+                val cellHeight = (context.resources.displayMetrics.widthPixels * 0.38).toInt()
+                    .coerceIn(TransferUiUtil.dp(context, 130), TransferUiUtil.dp(context, 175))
+
+                val frame = FrameLayout(context).apply {
+                    layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, cellHeight)
+                    background = TransferUiUtil.roundedBg(
+                        Color.parseColor("#DDE3EA"),
+                        8,
+                        context,
+                        if (isSelected) TransferUiUtil.accentBlue else TransferUiUtil.dividerColor,
+                        if (isSelected) 3 else 1
                     )
+                    clipToOutline = true
                 }
 
                 val coverView = ImageView(context).apply {
                     scaleType = ImageView.ScaleType.CENTER_CROP
-                    background = TransferUiUtil.roundedBg(Color.parseColor("#DDE3EA"), 6, context)
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
                 }
-                card.addView(coverView, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 46), TransferUiUtil.dp(context, 64)))
+                frame.addView(coverView)
 
                 val cacheKey = "$host|${manga.key}"
                 coverView.tag = cacheKey
@@ -1190,74 +1298,104 @@ object ComicTransferDialog {
                     loadCoverAsync(host, manga, cacheKey, coverView)
                 }
 
-                val textCol = LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                }
-                val titleView = TextView(context).apply {
-                    text = manga.name
-                    textSize = 14f
-                    setTypeface(typeface, Typeface.BOLD)
-                    setTextColor(TransferUiUtil.titleColor)
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
-                }
-                val sourceView = TextView(context).apply {
-                    text = manga.source
-                    textSize = 11f
-                    setTextColor(TransferUiUtil.subtitleColor)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                }
-                val badgeView = TextView(context).apply {
-                    text = "${manga.chapters.size} ch • ${TransferUiUtil.formatSize(manga.totalBytes)}"
-                    textSize = 11f
-                    setTypeface(typeface, Typeface.BOLD)
-                    setTextColor(TransferUiUtil.accentBlue)
-                    background = TransferUiUtil.roundedBg(TransferUiUtil.badgeBg, 6, context)
-                    setPadding(
-                        TransferUiUtil.dp(context, 6),
-                        TransferUiUtil.dp(context, 2),
-                        TransferUiUtil.dp(context, 6),
-                        TransferUiUtil.dp(context, 2)
+                // Overlay gradien gelap di bawah agar judul putih terbaca jelas
+                val gradientOverlay = View(context).apply {
+                    background = TransferUiUtil.makeBottomGradient()
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        TransferUiUtil.dp(context, 62),
+                        Gravity.BOTTOM
                     )
                 }
-                textCol.addView(titleView)
-                textCol.addView(sourceView)
-                textCol.addView(
-                    badgeView,
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = TransferUiUtil.dp(context, 4)
-                    }
-                )
+                frame.addView(gradientOverlay)
 
-                card.addView(
-                    textCol,
-                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        leftMargin = TransferUiUtil.dp(context, 10)
-                        rightMargin = TransferUiUtil.dp(context, 6)
-                    }
-                )
-
-                val cb = CheckBox(context).apply {
-                    isChecked = manga.key in selectedKeys
-                    isFocusable = false
-                    isClickable = false
+                // Judul komik di bagian bawah sampul
+                val titleView = TextView(context).apply {
+                    text = manga.name
+                    textSize = 11f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(
+                        TransferUiUtil.dp(context, 6),
+                        0,
+                        TransferUiUtil.dp(context, 6),
+                        TransferUiUtil.dp(context, 5)
+                    )
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.BOTTOM
+                    )
                 }
-                card.addView(cb)
+                frame.addView(titleView)
 
-                card.setOnClickListener {
+                // Badge jumlah chapter di pojok kiri atas
+                val chBadge = TextView(context).apply {
+                    text = "${manga.chapters.size} ch"
+                    textSize = 10f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    background = TransferUiUtil.roundedBg(TransferUiUtil.accentBlue, 5, context)
+                    setPadding(
+                        TransferUiUtil.dp(context, 5),
+                        TransferUiUtil.dp(context, 2),
+                        TransferUiUtil.dp(context, 5),
+                        TransferUiUtil.dp(context, 2)
+                    )
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.TOP or Gravity.START
+                    ).apply {
+                        topMargin = TransferUiUtil.dp(context, 5)
+                        leftMargin = TransferUiUtil.dp(context, 5)
+                    }
+                }
+                frame.addView(chBadge)
+
+                // Kotak centang kontras tinggi di pojok kanan atas
+                val checkBadge = TransferUiUtil.makeCheckBadge(context, isSelected, 22)
+                checkBadge.layoutParams = FrameLayout.LayoutParams(
+                    TransferUiUtil.dp(context, 22),
+                    TransferUiUtil.dp(context, 22),
+                    Gravity.TOP or Gravity.END
+                ).apply {
+                    topMargin = TransferUiUtil.dp(context, 5)
+                    rightMargin = TransferUiUtil.dp(context, 5)
+                }
+                frame.addView(checkBadge)
+
+                frame.setOnClickListener {
                     if (manga.key in selectedKeys) selectedKeys.remove(manga.key)
                     else selectedKeys.add(manga.key)
-                    cb.isChecked = manga.key in selectedKeys
+                    val nowSelected = manga.key in selectedKeys
+                    frame.background = TransferUiUtil.roundedBg(
+                        Color.parseColor("#DDE3EA"),
+                        8,
+                        context,
+                        if (nowSelected) TransferUiUtil.accentBlue else TransferUiUtil.dividerColor,
+                        if (nowSelected) 3 else 1
+                    )
+                    if (nowSelected) {
+                        checkBadge.text = "✓"
+                        checkBadge.setTextColor(Color.WHITE)
+                        checkBadge.background = TransferUiUtil.roundedBg(TransferUiUtil.accentBlue, 11, context, Color.WHITE, 1)
+                    } else {
+                        checkBadge.text = ""
+                        checkBadge.setTextColor(Color.TRANSPARENT)
+                        checkBadge.background = TransferUiUtil.roundedBg(Color.parseColor("#E6FFFFFF"), 11, context, TransferUiUtil.uncheckedBorder, 2)
+                    }
                     updateSummary()
                 }
-                return card
+                return frame
             }
         }
-        listView.adapter = adapter
+        gridView.adapter = adapter
 
-        val listHeight = (context.resources.displayMetrics.heightPixels * 0.56).toInt()
-        rootLayout.addView(listView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, listHeight))
+        val gridHeight = (context.resources.displayMetrics.heightPixels * 0.58).toInt()
+        rootLayout.addView(gridView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, gridHeight))
 
         val bottomRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1398,6 +1536,7 @@ object ComicTransferDialog {
         val clearBtn = TransferUiUtil.makeActionButton(context, "Kosongkan", Color.parseColor("#ECEFF1"), TransferUiUtil.mutedGray)
         val countText = TextView(context).apply {
             textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
             setTextColor(TransferUiUtil.subtitleColor)
             gravity = Gravity.END
         }
@@ -1459,7 +1598,7 @@ object ComicTransferDialog {
                         val bmp = coverCache.get(key)
                         if (bmp != null) thumb.setImageBitmap(bmp)
                         else loadCoverAsync(host, row.manga, key, thumb)
-                        bar.addView(thumb, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 26), TransferUiUtil.dp(context, 36)))
+                        bar.addView(thumb, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 28), TransferUiUtil.dp(context, 38)))
 
                         val tv = TextView(context).apply {
                             text = row.manga.name
@@ -1479,14 +1618,21 @@ object ComicTransferDialog {
                     }
                     is ChapterRow.Item -> {
                         val ch = row.chapter
+                        val isChecked = ch in checkedChapters
                         val card = LinearLayout(context).apply {
                             orientation = LinearLayout.HORIZONTAL
                             gravity = Gravity.CENTER_VERTICAL
-                            background = TransferUiUtil.roundedBg(TransferUiUtil.cardBg, 8, context, TransferUiUtil.dividerColor)
+                            background = TransferUiUtil.roundedBg(
+                                TransferUiUtil.cardBg,
+                                8,
+                                context,
+                                if (isChecked) TransferUiUtil.accentBlue else TransferUiUtil.dividerColor,
+                                if (isChecked) 2 else 1
+                            )
                             setPadding(
                                 TransferUiUtil.dp(context, 12),
                                 TransferUiUtil.dp(context, 9),
-                                TransferUiUtil.dp(context, 8),
+                                TransferUiUtil.dp(context, 10),
                                 TransferUiUtil.dp(context, 9)
                             )
                         }
@@ -1505,19 +1651,36 @@ object ComicTransferDialog {
                         }
                         textCol.addView(nameView)
                         textCol.addView(sizeView)
-                        card.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                        card.addView(
+                            textCol,
+                            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                rightMargin = TransferUiUtil.dp(context, 8)
+                            }
+                        )
 
-                        val cb = CheckBox(context).apply {
-                            isChecked = ch in checkedChapters
-                            isFocusable = false
-                            isClickable = false
-                        }
-                        card.addView(cb)
+                        val badge = TransferUiUtil.makeCheckBadge(context, isChecked, 24)
+                        card.addView(badge, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 24), TransferUiUtil.dp(context, 24)))
 
                         card.setOnClickListener {
                             if (ch in checkedChapters) checkedChapters.remove(ch)
                             else checkedChapters.add(ch)
-                            cb.isChecked = ch in checkedChapters
+                            val now = ch in checkedChapters
+                            card.background = TransferUiUtil.roundedBg(
+                                TransferUiUtil.cardBg,
+                                8,
+                                context,
+                                if (now) TransferUiUtil.accentBlue else TransferUiUtil.dividerColor,
+                                if (now) 2 else 1
+                            )
+                            if (now) {
+                                badge.text = "✓"
+                                badge.setTextColor(Color.WHITE)
+                                badge.background = TransferUiUtil.roundedBg(TransferUiUtil.accentBlue, 12, context, Color.WHITE, 1)
+                            } else {
+                                badge.text = ""
+                                badge.setTextColor(Color.TRANSPARENT)
+                                badge.background = TransferUiUtil.roundedBg(Color.parseColor("#E6FFFFFF"), 12, context, TransferUiUtil.uncheckedBorder, 2)
+                            }
                             updateSummary()
                         }
                         card
@@ -1582,25 +1745,152 @@ object ComicTransferDialog {
     }
 
     private fun showOtherFilesPicker(context: Context, host: String, docs: List<SharedDoc>) {
-        val labels = docs.map { "${it.name} (${TransferUiUtil.formatSize(it.size)})" }.toTypedArray()
-        val checked = BooleanArray(docs.size) { true }
+        val checkedDocs = docs.toMutableSet()
 
-        AlertDialog.Builder(context)
-            .setTitle("Pilih File (${docs.size})")
-            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                checked[which] = isChecked
-            }
-            .setPositiveButton("Unduh") { _, _ ->
-                val picked = docs.filterIndexed { i, _ -> checked[i] }
-                if (picked.isEmpty()) {
-                    Toast.makeText(context, "Belum ada file dipilih.", Toast.LENGTH_SHORT).show()
-                } else {
-                    downloadOtherFiles(context, host, picked)
+        val rootLayout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(TransferUiUtil.surfaceBg)
+            setPadding(
+                TransferUiUtil.dp(context, 14),
+                TransferUiUtil.dp(context, 14),
+                TransferUiUtil.dp(context, 14),
+                TransferUiUtil.dp(context, 12)
+            )
+        }
+
+        val header = TextView(context).apply {
+            text = "Pilih File (${docs.size})"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.titleColor)
+        }
+        rootLayout.addView(header)
+
+        val listView = ListView(context).apply {
+            divider = null
+            dividerHeight = TransferUiUtil.dp(context, 6)
+        }
+        val downloadBtn = TransferUiUtil.makeActionButton(context, "Unduh (${docs.size})", TransferUiUtil.accentBlue)
+        val cancelBtn = TransferUiUtil.makeActionButton(context, "Batal", TransferUiUtil.mutedGray)
+
+        val adapter = object : BaseAdapter() {
+            override fun getCount(): Int = docs.size
+            override fun getItem(position: Int): SharedDoc = docs[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val doc = docs[position]
+                val isChecked = doc in checkedDocs
+                val card = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = TransferUiUtil.roundedBg(
+                        TransferUiUtil.cardBg,
+                        8,
+                        context,
+                        if (isChecked) TransferUiUtil.accentBlue else TransferUiUtil.dividerColor,
+                        if (isChecked) 2 else 1
+                    )
+                    setPadding(
+                        TransferUiUtil.dp(context, 12),
+                        TransferUiUtil.dp(context, 10),
+                        TransferUiUtil.dp(context, 10),
+                        TransferUiUtil.dp(context, 10)
+                    )
                 }
+                val textCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+                val nameTv = TextView(context).apply {
+                    text = doc.name
+                    textSize = 13f
+                    setTextColor(TransferUiUtil.titleColor)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                val sizeTv = TextView(context).apply {
+                    text = TransferUiUtil.formatSize(doc.size)
+                    textSize = 11f
+                    setTextColor(TransferUiUtil.subtitleColor)
+                }
+                textCol.addView(nameTv)
+                textCol.addView(sizeTv)
+                card.addView(
+                    textCol,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        rightMargin = TransferUiUtil.dp(context, 8)
+                    }
+                )
+                val badge = TransferUiUtil.makeCheckBadge(context, isChecked, 24)
+                card.addView(badge, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 24), TransferUiUtil.dp(context, 24)))
+
+                card.setOnClickListener {
+                    if (doc in checkedDocs) checkedDocs.remove(doc)
+                    else checkedDocs.add(doc)
+                    val now = doc in checkedDocs
+                    card.background = TransferUiUtil.roundedBg(
+                        TransferUiUtil.cardBg,
+                        8,
+                        context,
+                        if (now) TransferUiUtil.accentBlue else TransferUiUtil.dividerColor,
+                        if (now) 2 else 1
+                    )
+                    if (now) {
+                        badge.text = "✓"
+                        badge.setTextColor(Color.WHITE)
+                        badge.background = TransferUiUtil.roundedBg(TransferUiUtil.accentBlue, 12, context, Color.WHITE, 1)
+                    } else {
+                        badge.text = ""
+                        badge.setTextColor(Color.TRANSPARENT)
+                        badge.background = TransferUiUtil.roundedBg(Color.parseColor("#E6FFFFFF"), 12, context, TransferUiUtil.uncheckedBorder, 2)
+                    }
+                    downloadBtn.text = "Unduh (${checkedDocs.size})"
+                }
+                return card
             }
-            .setNegativeButton("Batal", null)
+        }
+        listView.adapter = adapter
+
+        val listHeight = (context.resources.displayMetrics.heightPixels * 0.5).toInt()
+        rootLayout.addView(
+            listView,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, listHeight).apply {
+                topMargin = TransferUiUtil.dp(context, 8)
+            }
+        )
+
+        val bottomRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            addView(cancelBtn)
+            addView(
+                downloadBtn,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    leftMargin = TransferUiUtil.dp(context, 8)
+                }
+            )
+        }
+        rootLayout.addView(
+            bottomRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = TransferUiUtil.dp(context, 10)
+            }
+        )
+
+        val dialog = AlertDialog.Builder(context)
+            .setView(rootLayout)
+            .setCancelable(true)
             .create()
-            .showWithVisibleButtons()
+
+        cancelBtn.setOnClickListener { dialog.dismiss() }
+        downloadBtn.setOnClickListener {
+            val picked = docs.filter { it in checkedDocs }
+            if (picked.isEmpty()) {
+                Toast.makeText(context, "Belum ada file dipilih.", Toast.LENGTH_SHORT).show()
+            } else {
+                dialog.dismiss()
+                downloadOtherFiles(context, host, picked)
+            }
+        }
+        dialog.show()
     }
 
     private fun downloadOtherFiles(context: Context, host: String, docs: List<SharedDoc>) {
