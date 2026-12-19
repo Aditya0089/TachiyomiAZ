@@ -27,6 +27,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.GridView
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -87,12 +88,22 @@ private data class TransferChapter(
     val totalBytes: Long get() = files.sumOf { it.size }
 }
 
+private data class TransferCategory(
+    val id: Int,
+    val name: String
+)
+
 private data class TransferManga(
     val id: Long,
     val sourceId: Long,
     val source: String,
     val name: String,
-    val title: String
+    val title: String,
+    val unread: Int = 0,
+    val read: Int = 0,
+    val categories: List<Int> = emptyList(),
+    val lastReadRank: Int = Int.MAX_VALUE,
+    val dateAdded: Long = 0L
 ) {
     val key: String get() = "$id"
 }
@@ -490,24 +501,45 @@ private class TransferHttpServer(
             .put("sources", sourcesArray)
     }
 
-    // OPSI 3: Ambil daftar judul komik dari database favorit (sangat cepat, < 1 detik)
+    // OPSI 3: Ambil daftar komik, kategori, angka belum dibaca, dan urutan terakhir baca dari database Pustaka
     private fun buildLibraryMangaJson(onlySourceId: Long?): JSONObject {
-        val database = db ?: return JSONObject().put("mode", "library").put("manga", JSONArray())
+        val database = db ?: return JSONObject()
+            .put("mode", "library")
+            .put("categories", JSONArray())
+            .put("manga", JSONArray())
         val sm = sourceManager
         val dp = downloadProvider
-        val favorites = try { database.getFavoriteMangas() } catch (_: Exception) { emptyList() }
-        val filtered = if (onlySourceId != null) {
-            favorites.filter { it.source == onlySourceId }
+        val libraryRows = try { database.getLibraryMangas() } catch (_: Exception) { emptyList() }
+        val filteredRows = if (onlySourceId != null) {
+            libraryRows.filter { it.source == onlySourceId }
         } else {
-            favorites
-        }.sortedBy { it.title.lowercase() }
+            libraryRows
+        }
 
+        val lastReadMap = try {
+            database.getLastReadMangaIds().withIndex().associate { (idx, id) -> id to idx }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+
+        val allCats = try { database.getCategories() } catch (_: Exception) { emptyList() }
+        val catNameById = allCats.associate { (it.id ?: 0) to it.name }
+
+        // Satu komik bisa masuk ke lebih dari 1 kategori
+        val groupedByManga = filteredRows.groupBy { it.id ?: -1L }.filterKeys { it > 0L }
+        val usedCatIds = linkedSetOf<Int>()
         val arr = JSONArray()
-        for (m in filtered) {
-            val id = m.id ?: continue
+
+        for ((id, rows) in groupedByManga) {
+            val m = rows.first()
             val src = sm?.getOrStub(m.source)
             val srcDir = if (src != null && dp != null) dp.getSourceDirName(src) else "Source ${m.source}"
             val mangaDir = dp?.getMangaDirName(m) ?: m.title
+            val catIds = rows.map { it.category }.distinct()
+            usedCatIds.addAll(catIds)
+            val catArr = JSONArray()
+            catIds.forEach { catArr.put(it) }
+
             arr.put(
                 JSONObject()
                     .put("id", id)
@@ -515,10 +547,29 @@ private class TransferHttpServer(
                     .put("source", srcDir)
                     .put("name", mangaDir)
                     .put("title", m.title)
+                    .put("unread", m.unread)
+                    .put("read", m.read)
+                    .put("categories", catArr)
+                    .put("lastReadRank", lastReadMap[id] ?: Int.MAX_VALUE)
+                    .put("dateAdded", m.date_added)
             )
         }
+
+        val catsJson = JSONArray()
+        if (0 in usedCatIds) {
+            catsJson.put(JSONObject().put("id", 0).put("name", "Default"))
+        }
+        allCats
+            .filter { (it.id ?: -1) in usedCatIds && (it.id ?: -1) != 0 }
+            .sortedBy { it.order }
+            .forEach { cat ->
+                val cid = cat.id ?: return@forEach
+                catsJson.put(JSONObject().put("id", cid).put("name", catNameById[cid] ?: cat.name))
+            }
+
         return JSONObject()
             .put("mode", "library")
+            .put("categories", catsJson)
             .put("manga", arr)
     }
 
@@ -1399,6 +1450,7 @@ object ComicTransferDialog {
                 }
 
                 val root = JSONObject(body)
+                val categories = parseCategories(root)
                 val mangaList = parseMangaList(root)
 
                 main.post {
@@ -1411,7 +1463,7 @@ object ComicTransferDialog {
                     if (mangaList.isEmpty()) {
                         Toast.makeText(context, "Tidak ada komik di pustaka ini.", Toast.LENGTH_LONG).show()
                     } else {
-                        showMangaPicker(context, host, mangaList, rootDir, source, allSources, downloadsUriString)
+                        showMangaPicker(context, host, mangaList, categories, rootDir, source, allSources, downloadsUriString)
                     }
                 }
             } catch (e: Exception) {
@@ -1423,18 +1475,31 @@ object ComicTransferDialog {
         }.start()
     }
 
-    // Tampilan 3 GRID seperti Pustaka Tachiyomi + sampul asli + centang jelas
+    private enum class MangaSort(val label: String) {
+        TITLE_ASC("Abjad (A → Z)"),
+        TITLE_DESC("Abjad (Z → A)"),
+        LAST_READ("Terakhir dibaca"),
+        UNREAD_DESC("Belum dibaca terbanyak"),
+        DATE_ADDED("Terakhir ditambahkan")
+    }
+
+    // Tampilan 3 GRID seperti Pustaka Tachiyomi + kategori + sortir/filter + badge belum dibaca + sampul asli
     private fun showMangaPicker(
         context: Context,
         host: String,
         mangaList: List<TransferManga>,
+        categories: List<TransferCategory>,
         rootDir: UniFile,
         source: TransferSource,
         allSources: List<TransferSource>,
         downloadsUriString: String
     ) {
         val selectedKeys = mutableSetOf<String>()
-        var filtered = mangaList.toList()
+        var activeCategoryId: Int? = null // null = Semua
+        var activeSort = MangaSort.TITLE_ASC
+        var onlyUnread = false
+        var searchQuery = ""
+        var filtered = mangaList.sortedBy { it.title.lowercase() }
 
         val rootLayout = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -1471,13 +1536,79 @@ object ComicTransferDialog {
             )
             isSingleLine = true
         }
-        rootLayout.addView(
-            searchInput,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = TransferUiUtil.dp(context, 8)
-                bottomMargin = TransferUiUtil.dp(context, 8)
+        val searchRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        searchRow.addView(searchInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val sortBtn = TransferUiUtil.makeActionButton(context, "Urutkan", TransferUiUtil.badgeBg, TransferUiUtil.accentBlue)
+        searchRow.addView(
+            sortBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = TransferUiUtil.dp(context, 6)
             }
         )
+        rootLayout.addView(
+            searchRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = TransferUiUtil.dp(context, 8)
+                bottomMargin = TransferUiUtil.dp(context, 6)
+            }
+        )
+
+        // Baris tab Kategori Pustaka (muncul jika ada kategori)
+        val chipButtons = mutableListOf<Pair<Int?, Button>>()
+        if (categories.isNotEmpty()) {
+            val catScroll = HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+            }
+            val catRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val allChip = TransferUiUtil.makeActionButton(
+                context,
+                "Semua (${mangaList.size})",
+                TransferUiUtil.accentBlue,
+                Color.WHITE
+            ).apply {
+                textSize = 11f
+                minHeight = TransferUiUtil.dp(context, 30)
+                minimumHeight = TransferUiUtil.dp(context, 30)
+                setPadding(TransferUiUtil.dp(context, 10), TransferUiUtil.dp(context, 4), TransferUiUtil.dp(context, 10), TransferUiUtil.dp(context, 4))
+            }
+            catRow.addView(allChip)
+            chipButtons.add(null to allChip)
+
+            for (cat in categories) {
+                val countInCat = mangaList.count { cat.id in it.categories }
+                val chip = TransferUiUtil.makeActionButton(
+                    context,
+                    "${cat.name} ($countInCat)",
+                    Color.parseColor("#ECEFF1"),
+                    TransferUiUtil.titleColor
+                ).apply {
+                    textSize = 11f
+                    minHeight = TransferUiUtil.dp(context, 30)
+                    minimumHeight = TransferUiUtil.dp(context, 30)
+                    setPadding(TransferUiUtil.dp(context, 10), TransferUiUtil.dp(context, 4), TransferUiUtil.dp(context, 10), TransferUiUtil.dp(context, 4))
+                }
+                catRow.addView(
+                    chip,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        leftMargin = TransferUiUtil.dp(context, 6)
+                    }
+                )
+                chipButtons.add(cat.id to chip)
+            }
+            catScroll.addView(catRow)
+            rootLayout.addView(
+                catScroll,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = TransferUiUtil.dp(context, 6)
+                }
+            )
+        }
 
         val quickRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1598,6 +1729,31 @@ object ComicTransferDialog {
                 }
                 frame.addView(titleView)
 
+                if (manga.unread > 0) {
+                    val unreadBadge = TextView(context).apply {
+                        text = manga.unread.toString()
+                        textSize = 10f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                        background = TransferUiUtil.roundedBg(TransferUiUtil.accentBlue, 5, context)
+                        setPadding(
+                            TransferUiUtil.dp(context, 5),
+                            TransferUiUtil.dp(context, 1),
+                            TransferUiUtil.dp(context, 5),
+                            TransferUiUtil.dp(context, 1)
+                        )
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            Gravity.TOP or Gravity.START
+                        ).apply {
+                            topMargin = TransferUiUtil.dp(context, 5)
+                            leftMargin = TransferUiUtil.dp(context, 5)
+                        }
+                    }
+                    frame.addView(unreadBadge)
+                }
+
                 val checkBadge = TransferUiUtil.makeCheckBadge(context, isSelected, 22)
                 checkBadge.layoutParams = FrameLayout.LayoutParams(
                     TransferUiUtil.dp(context, 22),
@@ -1636,7 +1792,7 @@ object ComicTransferDialog {
         }
         gridView.adapter = adapter
 
-        val gridHeight = (context.resources.displayMetrics.heightPixels * 0.58).toInt()
+        val gridHeight = (context.resources.displayMetrics.heightPixels * 0.52).toInt()
         rootLayout.addView(gridView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, gridHeight))
 
         val bottomRow = LinearLayout(context).apply {
@@ -1657,15 +1813,75 @@ object ComicTransferDialog {
             }
         )
 
+        val applyFilterAndSort = {
+            val base = mangaList.filter { m ->
+                val catOk = activeCategoryId == null || activeCategoryId in m.categories
+                val unreadOk = !onlyUnread || m.unread > 0
+                val searchOk = searchQuery.isEmpty() || m.title.lowercase().contains(searchQuery)
+                catOk && unreadOk && searchOk
+            }
+            filtered = when (activeSort) {
+                MangaSort.TITLE_ASC -> base.sortedBy { it.title.lowercase() }
+                MangaSort.TITLE_DESC -> base.sortedByDescending { it.title.lowercase() }
+                MangaSort.LAST_READ -> base.sortedWith(compareBy<TransferManga> { it.lastReadRank }.thenBy { it.title.lowercase() })
+                MangaSort.UNREAD_DESC -> base.sortedWith(compareByDescending<TransferManga> { it.unread }.thenBy { it.title.lowercase() })
+                MangaSort.DATE_ADDED -> base.sortedWith(compareByDescending<TransferManga> { it.dateAdded }.thenBy { it.title.lowercase() })
+            }
+            header.text = "${source.name} (${filtered.size})"
+            adapter.notifyDataSetChanged()
+        }
+
+        val refreshChips = {
+            for ((catId, btn) in chipButtons) {
+                val selected = catId == activeCategoryId
+                btn.background = TransferUiUtil.roundedBg(
+                    if (selected) TransferUiUtil.accentBlue else Color.parseColor("#ECEFF1"),
+                    8,
+                    context
+                )
+                btn.setTextColor(if (selected) Color.WHITE else TransferUiUtil.titleColor)
+            }
+        }
+        for ((catId, btn) in chipButtons) {
+            btn.setOnClickListener {
+                activeCategoryId = catId
+                refreshChips()
+                applyFilterAndSort()
+            }
+        }
+
+        sortBtn.setOnClickListener {
+            val sortValues = MangaSort.values()
+            val options = Array(sortValues.size + 1) { idx ->
+                if (idx < sortValues.size) {
+                    val s = sortValues[idx]
+                    if (s == activeSort) "● ${s.label}" else s.label
+                } else {
+                    if (onlyUnread) "✓ Hanya belum dibaca (Aktif)" else "Filter: Hanya belum dibaca"
+                }
+            }
+            AlertDialog.Builder(context)
+                .setTitle("Urutkan & Filter")
+                .setItems(options) { _, which ->
+                    if (which < sortValues.size) {
+                        activeSort = sortValues[which]
+                    } else {
+                        onlyUnread = !onlyUnread
+                    }
+                    sortBtn.text = if (onlyUnread) "Urutkan •" else "Urutkan"
+                    applyFilterAndSort()
+                }
+                .setNegativeButton("Tutup", null)
+                .create()
+                .showWithVisibleButtons()
+        }
+
         searchInput.addTextChangedListener(
             object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                    val q = s?.toString()?.trim()?.lowercase().orEmpty()
-                    filtered = if (q.isEmpty()) mangaList else mangaList.filter {
-                        it.title.lowercase().contains(q)
-                    }
-                    adapter.notifyDataSetChanged()
+                    searchQuery = s?.toString()?.trim()?.lowercase().orEmpty()
+                    applyFilterAndSort()
                 }
                 override fun afterTextChanged(s: Editable?) {}
             }
@@ -1699,7 +1915,7 @@ object ComicTransferDialog {
                 Toast.makeText(context, "Belum ada komik dipilih.", Toast.LENGTH_SHORT).show()
             } else {
                 dialog.dismiss()
-                fetchChaptersForSelected(context, host, mangaList, selected, rootDir, source, allSources, downloadsUriString)
+                fetchChaptersForSelected(context, host, mangaList, categories, selected, rootDir, source, allSources, downloadsUriString)
             }
         }
         dialog.show()
@@ -1710,6 +1926,7 @@ object ComicTransferDialog {
         context: Context,
         host: String,
         allManga: List<TransferManga>,
+        categories: List<TransferCategory>,
         selectedManga: List<TransferManga>,
         rootDir: UniFile,
         source: TransferSource,
@@ -1745,9 +1962,9 @@ object ComicTransferDialog {
                     loading.dismiss()
                     if (chapters.isEmpty()) {
                         Toast.makeText(context, "Komik terpilih belum punya file unduhan.", Toast.LENGTH_LONG).show()
-                        showMangaPicker(context, host, allManga, rootDir, source, allSources, downloadsUriString)
+                        showMangaPicker(context, host, allManga, categories, rootDir, source, allSources, downloadsUriString)
                     } else {
-                        showChapterPicker(context, host, allManga, chapters, rootDir, source, allSources, downloadsUriString)
+                        showChapterPicker(context, host, allManga, categories, chapters, rootDir, source, allSources, downloadsUriString)
                     }
                 }
             } catch (e: Exception) {
@@ -1797,6 +2014,7 @@ object ComicTransferDialog {
         context: Context,
         host: String,
         allManga: List<TransferManga>,
+        categories: List<TransferCategory>,
         allChapters: List<TransferChapter>,
         rootDir: UniFile,
         source: TransferSource,
@@ -2008,7 +2226,7 @@ object ComicTransferDialog {
 
         backBtn.setOnClickListener {
             dialog.dismiss()
-            showMangaPicker(context, host, allManga, rootDir, source, allSources, downloadsUriString)
+            showMangaPicker(context, host, allManga, categories, rootDir, source, allSources, downloadsUriString)
         }
         downloadBtn.setOnClickListener {
             val picked = allChapters.filter { it in checkedChapters }
@@ -2597,18 +2815,38 @@ object ComicTransferDialog {
         return result
     }
 
+    private fun parseCategories(root: JSONObject): List<TransferCategory> {
+        val arr = root.optJSONArray("categories") ?: return emptyList()
+        val result = mutableListOf<TransferCategory>()
+        for (i in 0 until arr.length()) {
+            val c = arr.getJSONObject(i)
+            result.add(TransferCategory(c.getInt("id"), c.getString("name")))
+        }
+        return result
+    }
+
     private fun parseMangaList(root: JSONObject): List<TransferManga> {
         val mangaArr = root.optJSONArray("manga") ?: return emptyList()
         val result = mutableListOf<TransferManga>()
         for (i in 0 until mangaArr.length()) {
             val m = mangaArr.getJSONObject(i)
+            val catArr = m.optJSONArray("categories")
+            val cats = mutableListOf<Int>()
+            if (catArr != null) {
+                for (j in 0 until catArr.length()) cats.add(catArr.getInt(j))
+            }
             result.add(
                 TransferManga(
                     id = m.getLong("id"),
                     sourceId = m.getLong("sourceId"),
                     source = m.getString("source"),
                     name = m.getString("name"),
-                    title = m.optString("title", m.getString("name"))
+                    title = m.optString("title", m.getString("name")),
+                    unread = m.optInt("unread", 0),
+                    read = m.optInt("read", 0),
+                    categories = cats,
+                    lastReadRank = m.optInt("lastReadRank", Int.MAX_VALUE),
+                    dateAdded = m.optLong("dateAdded", 0L)
                 )
             )
         }
