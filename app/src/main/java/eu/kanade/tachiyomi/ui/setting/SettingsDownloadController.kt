@@ -75,27 +75,6 @@ class SettingsDownloadController : SettingsController() {
                 summary = "Unduh 2 chapter bersamaan dari sumber yang sama (matikan jika terkena batas server)"
                 defaultValue = false
             }
-            preference {
-                key = "wifi_transfer"
-                title = "Transfer Wi-Fi (Komik & File Lain)"
-                summary = "Kirim atau terima komik, chapter, APK, foto, video, dan file lain lewat Wi-Fi/Hotspot"
-                onClick {
-                    val act = activity ?: return@onClick
-                    val dirUri = preferences.downloadsDirectory().get()
-                    ComicTransferDialog.show(
-                        context = act,
-                        downloadsUriString = dirUri,
-                        onPickOtherFiles = {
-                            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                                addCategory(Intent.CATEGORY_OPENABLE)
-                                type = "*/*"
-                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                            }
-                            startActivityForResult(intent, TRANSFER_PICK_FILES)
-                        }
-                    )
-                }
-            }
             preferenceCategory {
                 titleRes = R.string.pref_remove_after_read
 
@@ -183,22 +162,6 @@ class SettingsDownloadController : SettingsController() {
                     val file = UniFile.fromUri(context, uri)
                     preferences.downloadsDirectory().set(file.uri.toString())
                 }
-            TRANSFER_PICK_FILES ->
-                if (data != null && resultCode == Activity.RESULT_OK) {
-                    val act = activity ?: return
-                    val uris = mutableListOf<Uri>()
-                    val clip = data.clipData
-                    if (clip != null) {
-                        for (i in 0 until clip.itemCount) {
-                            clip.getItemAt(i).uri?.let { uris.add(it) }
-                        }
-                    } else {
-                        data.data?.let { uris.add(it) }
-                    }
-                    if (uris.isNotEmpty()) {
-                        ComicTransferDialog.startSharingPickedUris(act, uris)
-                    }
-                }
         }
     }
 
@@ -248,6 +211,5 @@ class SettingsDownloadController : SettingsController() {
 
     private companion object {
         const val DOWNLOAD_DIR = 104
-        const val TRANSFER_PICK_FILES = 105
     }
 }
