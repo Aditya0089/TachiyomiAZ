@@ -203,6 +203,10 @@ private object TransferUiUtil {
         return raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "file_transfer" }
     }
 
+    fun normalizeMatchKey(raw: String): String {
+        return raw.lowercase().replace(Regex("[^a-z0-9]"), "")
+    }
+
     fun getLocalIp(): String? {
         return try {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
@@ -573,29 +577,105 @@ private class TransferHttpServer(
             .put("manga", arr)
     }
 
+    private fun resolveMangaDirWithFallback(
+        rootDir: UniFile,
+        manga: eu.kanade.tachiyomi.data.database.models.Manga,
+        src: eu.kanade.tachiyomi.source.Source?,
+        dp: DownloadProvider?
+    ): Pair<String, UniFile>? {
+        // 1. Cara resmi DownloadProvider (paling akurat kalau nama folder standar)
+        if (src != null && dp != null) {
+            val official = try { dp.findMangaDir(manga, src) } catch (_: Exception) { null }
+            if (official != null && official.exists()) {
+                val srcName = official.parentFile?.name
+                    ?: try { dp.getSourceDirName(src) } catch (_: Exception) { "" }
+                if (srcName.isNotEmpty()) return srcName to official
+            }
+        }
+
+        // 2. Cari langsung di rootDir (anti-gagal jika DownloadProvider berbeda / ada karakter khusus)
+        val rootChildren = rootDir.listFiles().orEmpty().filter { it.isDirectory && !it.name.isNullOrEmpty() }
+        val wantedSourceNames = if (src != null && dp != null) {
+            try { dp.getValidSourceDirNames(src) } catch (_: Exception) { emptyList() }
+        } else {
+            emptyList()
+        }
+        val wantedSourceKeys = buildSet {
+            src?.toString()?.let { add(TransferUiUtil.normalizeMatchKey(it)) }
+            wantedSourceNames.forEach { add(TransferUiUtil.normalizeMatchKey(it)) }
+        }.filter { it.isNotEmpty() }.toSet()
+
+        val candidateSourceDirs = mutableListOf<UniFile>()
+        for (sd in rootChildren) {
+            val name = sd.name ?: continue
+            val key = TransferUiUtil.normalizeMatchKey(name)
+            if (name in wantedSourceNames || wantedSourceKeys.any { key == it || key.startsWith(it) || it.startsWith(key) }) {
+                candidateSourceDirs.add(sd)
+            }
+        }
+        // Fallback terakhir: cek semua subfolder source jika masih belum ketemu
+        val searchSources = if (candidateSourceDirs.isNotEmpty()) candidateSourceDirs else rootChildren
+
+        val wantedMangaNames = if (dp != null) {
+            try { dp.getValidMangaDirNames(manga) } catch (_: Exception) { emptyList() }
+        } else {
+            emptyList()
+        }
+        val wantedMangaKeys = buildSet {
+            add(TransferUiUtil.normalizeMatchKey(manga.title))
+            wantedMangaNames.forEach { add(TransferUiUtil.normalizeMatchKey(it)) }
+        }.filter { it.isNotEmpty() }.toSet()
+
+        for (sd in searchSources) {
+            val srcName = sd.name ?: continue
+            // Cek kecocokan nama persis dulu (cepat)
+            for (wn in wantedMangaNames) {
+                val exact = sd.findFile(wn)
+                if (exact != null && exact.isDirectory) return srcName to exact
+            }
+            // Cek kecocokan normalisasi (abaikan simbol / spasi / huruf besar-kecil)
+            val mDirs = sd.listFiles().orEmpty().filter { it.isDirectory && !it.name.isNullOrEmpty() }
+            val matched = mDirs.firstOrNull { md ->
+                val mk = TransferUiUtil.normalizeMatchKey(md.name.orEmpty())
+                mk.isNotEmpty() && wantedMangaKeys.any { wk -> mk == wk }
+            } ?: mDirs.firstOrNull { md ->
+                val mk = TransferUiUtil.normalizeMatchKey(md.name.orEmpty())
+                mk.length >= 8 && wantedMangaKeys.any { wk -> wk.length >= 8 && (mk.startsWith(wk) || wk.startsWith(mk)) }
+            }
+            if (matched != null) return srcName to matched
+        }
+        return null
+    }
+
     // Folder downloads/ baru dibuka KHUSUS untuk komik yang dipilih user
     private fun scanChaptersForMangaIds(rootDir: UniFile, mangaIds: List<Long>): JSONObject {
         val database = db
         val sm = sourceManager
         val dp = downloadProvider
         val chaptersArray = JSONArray()
+        val debugReasons = mutableListOf<String>()
 
         for (mangaId in mangaIds) {
-            val manga = try { database?.getManga(mangaId) } catch (_: Exception) { null } ?: continue
+            val manga = try { database?.getManga(mangaId) } catch (_: Exception) { null }
+            if (manga == null) {
+                debugReasons.add("ID $mangaId tidak ada di DB")
+                continue
+            }
             val src = sm?.getOrStub(manga.source)
-            val mangaDir = if (src != null && dp != null) {
-                dp.findMangaDir(manga, src)
-            } else {
-                null
-            } ?: continue
+            val resolved = resolveMangaDirWithFallback(rootDir, manga, src, dp)
+            if (resolved == null) {
+                debugReasons.add("Folder '${manga.title}' tidak ketemu di ${rootDir.name}")
+                continue
+            }
 
+            val sourceDirName = resolved.first
+            val mangaDir = resolved.second
             val mangaDirName = mangaDir.name ?: continue
-            val sourceDirName = mangaDir.parentFile?.name
-                ?: if (src != null && dp != null) dp.getSourceDirName(src) else continue
 
             val entries = mangaDir.listFiles().orEmpty()
                 .sortedBy { it.name.orEmpty().lowercase() }
 
+            var foundForManga = 0
             for (entry in entries) {
                 val entryName = entry.name ?: continue
                 val filesArray = JSONArray()
@@ -614,6 +694,7 @@ private class TransferHttpServer(
                 }
 
                 if (filesArray.length() > 0) {
+                    foundForManga++
                     chaptersArray.put(
                         JSONObject()
                             .put("source", sourceDirName)
@@ -623,8 +704,13 @@ private class TransferHttpServer(
                     )
                 }
             }
+            if (foundForManga == 0) {
+                debugReasons.add("Folder '$sourceDirName/$mangaDirName' kosong (${entries.size} item)")
+            }
         }
-        return JSONObject().put("chapters", chaptersArray)
+        return JSONObject()
+            .put("chapters", chaptersArray)
+            .put("debug", debugReasons.take(2).joinToString(" | "))
     }
 
     private fun findRealCoverBytesById(mangaId: Long): ByteArray? {
@@ -1960,8 +2046,14 @@ object ComicTransferDialog {
 
                 main.post {
                     loading.dismiss()
+                    val debugNote = root.optString("debug", "")
                     if (chapters.isEmpty()) {
-                        Toast.makeText(context, "Komik terpilih belum punya file unduhan.", Toast.LENGTH_LONG).show()
+                        val msg = if (debugNote.isNotEmpty()) {
+                            "File unduhan tidak ditemukan.\n$debugNote"
+                        } else {
+                            "Komik terpilih belum punya file unduhan."
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                         showMangaPicker(context, host, allManga, categories, rootDir, source, allSources, downloadsUriString)
                     } else {
                         showChapterPicker(context, host, allManga, categories, chapters, rootDir, source, allSources, downloadsUriString)
