@@ -1,4 +1,3 @@
-```kotlin
 package eu.kanade.tachiyomi.ui.setting
 
 import android.app.AlertDialog
@@ -2468,4 +2467,3 @@ object ComicTransferDialog {
         return if (":" in trimmed) trimmed else "$trimmed:${TransferUiUtil.HTTP_PORT}"
     }
 }
-```
