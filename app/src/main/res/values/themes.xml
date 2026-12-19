@@ -89,17 +89,37 @@
         <item name="navigation_view_theme">@style/Theme.Widget.NavigationView.Light</item>
     </style>
 
-    <style name="Theme.Tachiyomi.LightBlue" parent="Theme.Base">
-        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
-        <item name="android:statusBarColor">@android:color/transparent</item>
-        <item name="android:navigationBarColor">@color/colorPrimaryDark</item>
+    <style name="Theme.Tachiyomi.LightBlue" parent="Theme.Tachiyomi.Dark">
+        <item name="backgroundImage">@drawable/lilith</item>
+        <item name="android:colorBackground">@android:color/transparent</item>
+        <item name="android:statusBarColor">@color/fumo_status_bar</item>
+        <item name="android:navigationBarColor">@color/fumo_status_bar</item>
 
-        <item name="colorPrimary">@color/colorPrimary</item>
-        <item name="colorOnPrimary">@color/textColorPrimaryDark</item>
-        <item name="colorPrimaryVariant">@color/colorPrimaryDark</item>
+        <item name="colorPrimary">@color/fumo_primary</item>
+        <item name="colorPrimaryVariant">@color/fumo_secondary</item>
+        <item name="colorSecondary">@color/fumo_secondary</item>
+        <item name="colorAccent">@color/fumo_secondary</item>
+        <item name="colorOnPrimary">@color/md_white_1000</item>
+        <item name="colorOnSurface">@color/md_white_1000</item>
+        <item name="colorSurface">@color/md_black_1000_12</item>
 
-        <item name="actionBarTheme">@style/Theme.Toolbar.Light</item>
-        <item name="navigation_view_theme">@style/Theme.Widget.NavigationView.Blue</item>
+        <item name="android:textColor">@color/md_white_1000</item>
+        <item name="android:textColorPrimary">@color/md_white_1000</item>
+        <item name="android:textColorSecondary">@color/md_white_1000</item>
+        <item name="android:textColorHint">@color/md_white_1000</item>
+
+        <item name="md_background_color">@color/fumo_primary</item>
+        <item name="md_color_title">@color/md_white_1000</item>
+        <item name="md_color_compact_title">@color/md_white_1000</item>
+        <item name="md_color_content">@color/fumo_secondary</item>
+        <item name="md_color_button_text">@color/fumo_secondary</item>
+        <item name="md_corner_radius">@dimen/card_radius</item>
+
+        <item name="actionBarTheme">@style/Theme.Toolbar.Fumo</item>
+        <item name="dialogTheme">@style/Theme.AlertDialog.Fumo</item>
+        <item name="alertDialogTheme">@style/Theme.AlertDialog.Fumo</item>
+        <item name="navigation_view_theme">@style/Theme.Widget.NavigationView.Fumo</item>
+        <item name="mangaInfoBG">@color/md_black_1000_30</item>
     </style>
 
     <style name="Theme.EHActivity" parent="Theme.Tachiyomi.Light">
