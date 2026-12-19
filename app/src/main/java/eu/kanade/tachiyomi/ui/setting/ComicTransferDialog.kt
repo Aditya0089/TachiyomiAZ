@@ -36,6 +36,9 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.hippo.unifile.UniFile
+import eu.kanade.tachiyomi.data.backup.BackupCreateService
+import eu.kanade.tachiyomi.data.backup.full.FullBackupManager
+import eu.kanade.tachiyomi.data.backup.full.models.BackupFull
 import eu.kanade.tachiyomi.data.cache.CoverCache
 import eu.kanade.tachiyomi.data.database.DatabaseHelper
 import eu.kanade.tachiyomi.data.download.DownloadProvider
@@ -1000,6 +1003,7 @@ object ComicTransferDialog {
     ) {
         val options = arrayOf(
             "Kirim Komik (Server Wi-Fi)",
+            "Kirim Cadangan (Pustaka & Pengaturan)",
             "Kirim File Lain (APK, Foto, Video, dll.)",
             "Terima dari HP Lain (Auto-Deteksi)"
         )
@@ -1015,13 +1019,62 @@ object ComicTransferDialog {
                             startServerDialog(context, comicRoot = rootDir, docs = emptyList())
                         }
                     }
-                    1 -> onPickOtherFiles()
-                    2 -> startReceivePicker(context, downloadsUriString)
+                    1 -> createAndShareFullBackup(context)
+                    2 -> onPickOtherFiles()
+                    3 -> startReceivePicker(context, downloadsUriString)
                 }
             }
             .setNegativeButton("Batal", null)
             .create()
             .showWithVisibleButtons()
+    }
+
+    private fun createAndShareFullBackup(context: Context) {
+        val loading = AlertDialog.Builder(context)
+            .setTitle("Membuat Cadangan...")
+            .setMessage("Menyiapkan Manga, Kategori, Bab, Pelacakan, Riwayat, dan Pengaturan...")
+            .setCancelable(false)
+            .create()
+            .showWithVisibleButtons()
+
+        Thread {
+            try {
+                val appCtx = context.applicationContext
+                val backupDir = File(appCtx.cacheDir, "transfer_backup").apply {
+                    deleteRecursively()
+                    mkdirs()
+                }
+                val fileName = BackupFull.getDefaultFilename()
+                val destFile = File(backupDir, fileName)
+                val manager = FullBackupManager(appCtx)
+                manager.createBackup(
+                    uri = Uri.fromFile(destFile),
+                    flags = BackupCreateService.BACKUP_ALL,
+                    isJob = false
+                )
+
+                val doc = SharedDoc(
+                    id = 1,
+                    name = destFile.name,
+                    size = destFile.length(),
+                    uri = Uri.fromFile(destFile)
+                )
+
+                main.post {
+                    if (loading.isShowing) loading.dismiss()
+                    if (!destFile.exists() || destFile.length() <= 0L) {
+                        Toast.makeText(context, "File cadangan kosong / gagal dibuat.", Toast.LENGTH_LONG).show()
+                    } else {
+                        startServerDialog(context, comicRoot = null, docs = listOf(doc))
+                    }
+                }
+            } catch (e: Exception) {
+                main.post {
+                    if (loading.isShowing) loading.dismiss()
+                    Toast.makeText(context, "Gagal membuat cadangan: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
     }
 
     fun startSharingPickedUris(context: Context, uris: List<Uri>) {
