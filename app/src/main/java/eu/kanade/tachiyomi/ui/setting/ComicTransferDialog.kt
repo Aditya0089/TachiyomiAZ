@@ -32,6 +32,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.hippo.unifile.UniFile
@@ -1564,9 +1565,8 @@ object ComicTransferDialog {
     private enum class MangaSort(val label: String) {
         TITLE_ASC("Abjad (A → Z)"),
         TITLE_DESC("Abjad (Z → A)"),
-        LAST_READ("Terakhir dibaca"),
-        UNREAD_DESC("Belum dibaca terbanyak"),
-        DATE_ADDED("Terakhir ditambahkan")
+        UNREAD_ASC("Belum dibaca ↑ (Sedikit → Terbanyak)"),
+        UNREAD_DESC("Belum dibaca ↓ (Terbanyak → Sedikit)")
     }
 
     // Tampilan 3 GRID seperti Pustaka Tachiyomi + kategori + sortir/filter + badge belum dibaca + sampul asli
@@ -1909,9 +1909,8 @@ object ComicTransferDialog {
             filtered = when (activeSort) {
                 MangaSort.TITLE_ASC -> base.sortedBy { it.title.lowercase() }
                 MangaSort.TITLE_DESC -> base.sortedByDescending { it.title.lowercase() }
-                MangaSort.LAST_READ -> base.sortedWith(compareBy<TransferManga> { it.lastReadRank }.thenBy { it.title.lowercase() })
+                MangaSort.UNREAD_ASC -> base.sortedWith(compareBy<TransferManga> { it.unread }.thenBy { it.title.lowercase() })
                 MangaSort.UNREAD_DESC -> base.sortedWith(compareByDescending<TransferManga> { it.unread }.thenBy { it.title.lowercase() })
-                MangaSort.DATE_ADDED -> base.sortedWith(compareByDescending<TransferManga> { it.dateAdded }.thenBy { it.title.lowercase() })
             }
             header.text = "${source.name} (${filtered.size})"
             adapter.notifyDataSetChanged()
@@ -1937,24 +1936,44 @@ object ComicTransferDialog {
         }
 
         sortBtn.setOnClickListener {
-            val sortValues = MangaSort.values()
-            val options = Array(sortValues.size + 1) { idx ->
-                if (idx < sortValues.size) {
-                    val s = sortValues[idx]
-                    if (s == activeSort) "● ${s.label}" else s.label
-                } else {
-                    if (onlyUnread) "✓ Hanya belum dibaca (Aktif)" else "Filter: Hanya belum dibaca"
-                }
+            val unreadLabel = when {
+                !onlyUnread -> "Belum dibaca (↑↓)"
+                activeSort == MangaSort.UNREAD_ASC -> "✓ Belum dibaca ↑ (Sedikit → Terbanyak)"
+                else -> "✓ Belum dibaca ↓ (Terbanyak → Sedikit)"
             }
+            val options = arrayOf(
+                if (activeSort == MangaSort.TITLE_ASC && !onlyUnread) "● Abjad (A → Z)" else "Abjad (A → Z)",
+                if (activeSort == MangaSort.TITLE_DESC && !onlyUnread) "● Abjad (Z → A)" else "Abjad (Z → A)",
+                unreadLabel
+            )
             AlertDialog.Builder(context)
                 .setTitle("Urutkan & Filter")
                 .setItems(options) { _, which ->
-                    if (which < sortValues.size) {
-                        activeSort = sortValues[which]
-                    } else {
-                        onlyUnread = !onlyUnread
+                    when (which) {
+                        0 -> {
+                            onlyUnread = false
+                            activeSort = MangaSort.TITLE_ASC
+                        }
+                        1 -> {
+                            onlyUnread = false
+                            activeSort = MangaSort.TITLE_DESC
+                        }
+                        2 -> {
+                            if (!onlyUnread) {
+                                onlyUnread = true
+                                activeSort = MangaSort.UNREAD_ASC
+                            } else if (activeSort == MangaSort.UNREAD_ASC) {
+                                activeSort = MangaSort.UNREAD_DESC
+                            } else {
+                                activeSort = MangaSort.UNREAD_ASC
+                            }
+                        }
                     }
-                    sortBtn.text = if (onlyUnread) "Urutkan •" else "Urutkan"
+                    sortBtn.text = when {
+                        onlyUnread && activeSort == MangaSort.UNREAD_ASC -> "Urutkan ↑"
+                        onlyUnread && activeSort == MangaSort.UNREAD_DESC -> "Urutkan ↓"
+                        else -> "Urutkan"
+                    }
                     applyFilterAndSort()
                 }
                 .setNegativeButton("Tutup", null)
@@ -2768,6 +2787,29 @@ object ComicTransferDialog {
         }
     }
 
+    private class ChapterDownloadCardUi(
+        val progressBar: ProgressBar,
+        val statusLabel: TextView
+    )
+
+    private class MangaDownloadGroupUi(
+        val headerText: TextView,
+        val chaptersContainer: LinearLayout,
+        var expanded: Boolean,
+        val title: String,
+        val totalChapters: Int
+    ) {
+        fun updateHeader(doneCount: Int, failCount: Int) {
+            val arrow = if (expanded) "▾" else "▸"
+            val extra = when {
+                failCount > 0 -> " • $doneCount/$totalChapters selesai ($failCount gagal)"
+                doneCount >= totalChapters -> " • ✓ Selesai ($totalChapters/$totalChapters)"
+                else -> " • $doneCount/$totalChapters selesai"
+            }
+            headerText.text = "$arrow $title$extra"
+        }
+    }
+
     private fun startComicDownload(
         context: Context,
         host: String,
@@ -2775,13 +2817,194 @@ object ComicTransferDialog {
         rootDir: UniFile
     ) {
         val cancelled = AtomicBoolean(false)
-        val ui = createProgressDialog(context, "Mengunduh Komik", cancelled)
+
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(TransferUiUtil.surfaceBg)
+            setPadding(
+                TransferUiUtil.dp(context, 14),
+                TransferUiUtil.dp(context, 14),
+                TransferUiUtil.dp(context, 14),
+                TransferUiUtil.dp(context, 12)
+            )
+        }
+
+        val titleTv = TextView(context).apply {
+            text = "Mengunduh Komik (${chapters.size} ch)"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.titleColor)
+        }
+        val overallBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            progress = 0
+            isIndeterminate = false
+        }
+        val overallStatsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, TransferUiUtil.dp(context, 4), 0, 0)
+        }
+        val overallSizeTv = TextView(context).apply {
+            text = "0 B"
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.titleColor)
+        }
+        val overallPctTv = TextView(context).apply {
+            text = "0%"
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.accentBlue)
+        }
+        overallStatsRow.addView(overallSizeTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        overallStatsRow.addView(overallPctTv)
+
+        val overallSpeedTv = TextView(context).apply {
+            text = "Kecepatan: menghitung... • Sisa: menghitung..."
+            textSize = 12f
+            setTextColor(TransferUiUtil.subtitleColor)
+            setPadding(0, TransferUiUtil.dp(context, 2), 0, TransferUiUtil.dp(context, 8))
+        }
+
+        root.addView(titleTv)
+        root.addView(
+            overallBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, TransferUiUtil.dp(context, 8)).apply {
+                topMargin = TransferUiUtil.dp(context, 8)
+            }
+        )
+        root.addView(overallStatsRow)
+        root.addView(overallSpeedTv)
+
+        // Daftar chapter dikelompokkan per judul komik & bisa disembunyikan (collapse/expand)
+        val scrollView = ScrollView(context)
+        val listContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val chapterUiMap = HashMap<TransferChapter, ChapterDownloadCardUi>()
+        val groupUiMap = LinkedHashMap<String, MangaDownloadGroupUi>()
+        val groupDoneCount = HashMap<String, Int>()
+        val groupFailCount = HashMap<String, Int>()
+
+        val grouped = chapters.groupBy { it.manga }
+        for ((mangaTitle, chList) in grouped) {
+            groupDoneCount[mangaTitle] = 0
+            groupFailCount[mangaTitle] = 0
+
+            val headerTv = TextView(context).apply {
+                textSize = 13f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(TransferUiUtil.accentBlue)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(
+                    TransferUiUtil.dp(context, 6),
+                    TransferUiUtil.dp(context, 10),
+                    TransferUiUtil.dp(context, 6),
+                    TransferUiUtil.dp(context, 4)
+                )
+            }
+            val chContainer = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            val groupUi = MangaDownloadGroupUi(
+                headerText = headerTv,
+                chaptersContainer = chContainer,
+                expanded = true,
+                title = mangaTitle,
+                totalChapters = chList.size
+            )
+            groupUi.updateHeader(0, 0)
+            groupUiMap[mangaTitle] = groupUi
+
+            headerTv.setOnClickListener {
+                groupUi.expanded = !groupUi.expanded
+                chContainer.visibility = if (groupUi.expanded) View.VISIBLE else View.GONE
+                groupUi.updateHeader(groupDoneCount[mangaTitle] ?: 0, groupFailCount[mangaTitle] ?: 0)
+            }
+
+            listContainer.addView(headerTv)
+
+            for (ch in chList) {
+                val card = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = TransferUiUtil.roundedBg(Color.WHITE, 8, context, TransferUiUtil.dividerColor, 1)
+                    setPadding(
+                        TransferUiUtil.dp(context, 12),
+                        TransferUiUtil.dp(context, 8),
+                        TransferUiUtil.dp(context, 12),
+                        TransferUiUtil.dp(context, 8)
+                    )
+                }
+                val chTitle = TextView(context).apply {
+                    text = ch.name
+                    textSize = 13f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(TransferUiUtil.titleColor)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                val chBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+                    max = 1000
+                    progress = 0
+                }
+                val chStatus = TextView(context).apply {
+                    text = "Menunggu • ${TransferUiUtil.formatSize(ch.totalBytes)}"
+                    textSize = 11f
+                    setTextColor(TransferUiUtil.subtitleColor)
+                }
+                card.addView(chTitle)
+                card.addView(
+                    chBar,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, TransferUiUtil.dp(context, 6)).apply {
+                        topMargin = TransferUiUtil.dp(context, 4)
+                        bottomMargin = TransferUiUtil.dp(context, 3)
+                    }
+                )
+                card.addView(chStatus)
+
+                chapterUiMap[ch] = ChapterDownloadCardUi(chBar, chStatus)
+                chContainer.addView(
+                    card,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = TransferUiUtil.dp(context, 6)
+                    }
+                )
+            }
+            listContainer.addView(chContainer)
+        }
+
+        scrollView.addView(listContainer)
+        val scrollHeight = (context.resources.displayMetrics.heightPixels * 0.48).toInt()
+        root.addView(scrollView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, scrollHeight))
+
+        val cancelBtn = TransferUiUtil.makeActionButton(context, "Batal", TransferUiUtil.mutedGray)
+        root.addView(
+            LinearLayout(context).apply {
+                gravity = Gravity.END
+                addView(cancelBtn)
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = TransferUiUtil.dp(context, 10)
+            }
+        )
+
+        val dialog = AlertDialog.Builder(context)
+            .setView(root)
+            .setCancelable(true)
+            .setOnCancelListener { cancelled.set(true) }
+            .create()
+
+        cancelBtn.setOnClickListener {
+            cancelled.set(true)
+            dialog.dismiss()
+        }
+        dialog.show()
 
         Thread {
-            val allFiles = chapters.flatMap { it.files }
-            val totalFiles = allFiles.size
-            val totalBytes = allFiles.sumOf { if (it.size > 0L) it.size else 0L }
-            var transferredBytes = 0L
+            val totalBytesAll = chapters.sumOf { ch -> ch.files.sumOf { if (it.size > 0L) it.size else 0L } }
+            var overallBytesDone = 0L
             var ok = 0
             var fail = 0
             var lastErr = ""
@@ -2792,83 +3015,142 @@ object ComicTransferDialog {
             var prevSampleBytes = 0L
             var prevSampleMs = startTimeMs
 
-            for ((idx, rf) in allFiles.withIndex()) {
+            for (ch in chapters) {
                 if (cancelled.get()) break
-                val name = rf.relPath.substringAfterLast('/')
-                val fileLabel = "File ${idx + 1} / $totalFiles • $name"
-                updateProgressUi(ui, fileLabel, transferredBytes, totalBytes, smoothedSpeed, force = true)
+                val chTotalBytes = ch.files.sumOf { if (it.size > 0L) it.size else 0L }
+                var chBytesDone = 0L
+                var chFail = 0
+                val cardUi = chapterUiMap[ch]
 
-                try {
-                    val segments = rf.relPath.split("/").filter { it.isNotEmpty() }
-                    var dir: UniFile = rootDir
-                    for (seg in segments.dropLast(1)) {
-                        dir = dir.findFile(seg) ?: dir.createDirectory(seg)
-                            ?: throw IllegalStateException("Gagal buat folder $seg")
-                    }
-                    val fileName = segments.last()
-                    val existing = dir.findFile(fileName)
-                    if (existing != null && existing.isFile && existing.length() == rf.size) {
-                        transferredBytes += if (rf.size > 0L) rf.size else 0L
-                        prevSampleBytes = transferredBytes
-                        ok++
-                        continue
-                    }
+                main.post {
+                    if (!dialog.isShowing) return@post
+                    cardUi?.statusLabel?.setTextColor(TransferUiUtil.accentBlue)
+                    cardUi?.statusLabel?.text = "Mengunduh... 0% • ${TransferUiUtil.formatSize(chTotalBytes)}"
+                }
 
-                    val encoded = URLEncoder.encode(rf.relPath, "UTF-8")
-                    val conn = (URL("http://$host/file?path=$encoded").openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 10_000
-                        readTimeout = 60_000
-                        requestMethod = "GET"
-                    }
+                for (rf in ch.files) {
+                    if (cancelled.get()) break
+                    try {
+                        val segments = rf.relPath.split("/").filter { it.isNotEmpty() }
+                        var dir: UniFile = rootDir
+                        for (seg in segments.dropLast(1)) {
+                            dir = dir.findFile(seg) ?: dir.createDirectory(seg)
+                                ?: throw IllegalStateException("Gagal buat folder $seg")
+                        }
+                        val fileName = segments.last()
+                        val existing = dir.findFile(fileName)
+                        if (existing != null && existing.isFile && existing.length() == rf.size) {
+                            val sz = if (rf.size > 0L) rf.size else 0L
+                            chBytesDone += sz
+                            overallBytesDone += sz
+                            prevSampleBytes = overallBytesDone
+                            ok++
+                            continue
+                        }
 
-                    if (conn.responseCode != 200) {
-                        lastErr = "HTTP ${conn.responseCode}"
-                        fail++
-                        conn.disconnect()
-                        continue
-                    }
+                        val encoded = URLEncoder.encode(rf.relPath, "UTF-8")
+                        val conn = (URL("http://$host/file?path=$encoded").openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 10_000
+                            readTimeout = 60_000
+                            requestMethod = "GET"
+                        }
+                        if (conn.responseCode != 200) {
+                            lastErr = "HTTP ${conn.responseCode}"
+                            chFail++
+                            fail++
+                            conn.disconnect()
+                            continue
+                        }
 
-                    existing?.delete()
-                    val dest = dir.createFile(fileName)
-                        ?: throw IllegalStateException("Gagal buat file $fileName")
+                        existing?.delete()
+                        val dest = dir.createFile(fileName)
+                            ?: throw IllegalStateException("Gagal buat file $fileName")
 
-                    conn.inputStream.use { input ->
-                        BufferedOutputStream(dest.openOutputStream()).use { out ->
-                            var read: Int
-                            while (input.read(buffer).also { read = it } != -1) {
-                                if (cancelled.get()) break
-                                out.write(buffer, 0, read)
-                                transferredBytes += read
-                                val now = System.currentTimeMillis()
-                                if (now - lastUiMs >= 350L) {
-                                    val dt = (now - prevSampleMs) / 1000.0
-                                    if (dt >= 0.35) {
-                                        val inst = (transferredBytes - prevSampleBytes) / dt
-                                        smoothedSpeed = if (smoothedSpeed <= 0.0) inst else (smoothedSpeed * 0.65 + inst * 0.35)
-                                        prevSampleBytes = transferredBytes
-                                        prevSampleMs = now
+                        conn.inputStream.use { input ->
+                            BufferedOutputStream(dest.openOutputStream()).use { out ->
+                                var read: Int
+                                while (input.read(buffer).also { read = it } != -1) {
+                                    if (cancelled.get()) break
+                                    out.write(buffer, 0, read)
+                                    chBytesDone += read
+                                    overallBytesDone += read
+
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastUiMs >= 350L) {
+                                        val dt = (now - prevSampleMs) / 1000.0
+                                        if (dt >= 0.35) {
+                                            val inst = (overallBytesDone - prevSampleBytes) / dt
+                                            smoothedSpeed = if (smoothedSpeed <= 0.0) inst else (smoothedSpeed * 0.65 + inst * 0.35)
+                                            prevSampleBytes = overallBytesDone
+                                            prevSampleMs = now
+                                        }
+                                        lastUiMs = now
+
+                                        val allPct = if (totalBytesAll > 0L) ((overallBytesDone.toDouble() / totalBytesAll.toDouble()) * 100.0).coerceIn(0.0, 100.0) else 0.0
+                                        val chPct = if (chTotalBytes > 0L) ((chBytesDone.toDouble() / chTotalBytes.toDouble()) * 100.0).coerceIn(0.0, 100.0) else 0.0
+                                        val etaAll = if (totalBytesAll > overallBytesDone && smoothedSpeed > 1024.0) ((totalBytesAll - overallBytesDone) / smoothedSpeed).toLong() else -1L
+                                        val etaCh = if (chTotalBytes > chBytesDone && smoothedSpeed > 1024.0) ((chTotalBytes - chBytesDone) / smoothedSpeed).toLong() else -1L
+                                        val spdText = TransferUiUtil.formatSpeed(smoothedSpeed)
+
+                                        main.post {
+                                            if (!dialog.isShowing) return@post
+                                            overallBar.progress = (allPct * 10.0).toInt().coerceIn(0, 1000)
+                                            overallSizeTv.text = "${TransferUiUtil.formatSize(overallBytesDone)} / ${TransferUiUtil.formatSize(totalBytesAll)}"
+                                            overallPctTv.text = "${allPct.toInt()}%"
+                                            overallSpeedTv.text = "$spdText • Sisa: ${TransferUiUtil.formatEta(etaAll)}"
+
+                                            cardUi?.progressBar?.progress = (chPct * 10.0).toInt().coerceIn(0, 1000)
+                                            cardUi?.statusLabel?.text = "${TransferUiUtil.formatSize(chBytesDone)} / ${TransferUiUtil.formatSize(chTotalBytes)} • ${chPct.toInt()}% • $spdText • ${TransferUiUtil.formatEta(etaCh)}"
+                                        }
                                     }
-                                    lastUiMs = now
-                                    updateProgressUi(ui, fileLabel, transferredBytes, totalBytes, smoothedSpeed)
                                 }
                             }
                         }
+                        conn.disconnect()
+                        if (cancelled.get()) {
+                            dest.delete()
+                        } else {
+                            ok++
+                        }
+                    } catch (e: Exception) {
+                        lastErr = e.message ?: e.javaClass.simpleName
+                        chFail++
+                        fail++
                     }
-                    conn.disconnect()
+                }
 
-                    if (cancelled.get()) {
-                        dest.delete()
+                if (!cancelled.get()) {
+                    val mTitle = ch.manga
+                    if (chFail == 0) {
+                        groupDoneCount[mTitle] = (groupDoneCount[mTitle] ?: 0) + 1
                     } else {
-                        ok++
+                        groupFailCount[mTitle] = (groupFailCount[mTitle] ?: 0) + 1
                     }
-                } catch (e: Exception) {
-                    lastErr = e.message ?: e.javaClass.simpleName
-                    fail++
+                    val doneCnt = groupDoneCount[mTitle] ?: 0
+                    val failCnt = groupFailCount[mTitle] ?: 0
+                    val allPct = if (totalBytesAll > 0L) ((overallBytesDone.toDouble() / totalBytesAll.toDouble()) * 100.0).coerceIn(0.0, 100.0) else 100.0
+
+                    main.post {
+                        if (!dialog.isShowing) return@post
+                        overallBar.progress = (allPct * 10.0).toInt().coerceIn(0, 1000)
+                        overallSizeTv.text = "${TransferUiUtil.formatSize(overallBytesDone)} / ${TransferUiUtil.formatSize(totalBytesAll)}"
+                        overallPctTv.text = "${allPct.toInt()}%"
+
+                        if (chFail == 0) {
+                            cardUi?.progressBar?.progress = 1000
+                            cardUi?.statusLabel?.setTextColor(Color.parseColor("#2E7D32"))
+                            cardUi?.statusLabel?.text = "✓ Selesai • ${TransferUiUtil.formatSize(chTotalBytes)}"
+                        } else {
+                            cardUi?.statusLabel?.setTextColor(Color.parseColor("#C62828"))
+                            cardUi?.statusLabel?.text = "✗ Gagal ($chFail file) • $lastErr"
+                        }
+                        groupUiMap[mTitle]?.updateHeader(doneCnt, failCnt)
+                    }
                 }
             }
 
             main.post {
-                if (ui.dialog.isShowing) ui.dialog.dismiss()
+                if (dialog.isShowing) dialog.dismiss()
                 val errNote = if (fail > 0 && lastErr.isNotEmpty()) "\nError: $lastErr" else ""
                 val msg = if (cancelled.get()) {
                     "Transfer dibatalkan. Berhasil: $ok, Gagal: $fail$errNote"
