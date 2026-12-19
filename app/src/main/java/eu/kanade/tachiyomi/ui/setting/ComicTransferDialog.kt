@@ -242,6 +242,24 @@ private object TransferUiUtil {
         return String.format("%.2f GB", mb / 1024.0)
     }
 
+    fun formatSpeed(bytesPerSec: Double): String {
+        if (bytesPerSec <= 0.0) return "0 KB/s"
+        val kb = bytesPerSec / 1024.0
+        if (kb < 1024.0) return String.format("%.0f KB/s", kb)
+        return String.format("%.2f MB/s", kb / 1024.0)
+    }
+
+    fun formatEta(seconds: Long): String {
+        if (seconds < 0) return "menghitung..."
+        if (seconds < 60) return "± ${seconds} dtk"
+        val min = seconds / 60
+        val sec = seconds % 60
+        if (min < 60) return "± $min mnt $sec dtk"
+        val hrs = min / 60
+        val remMin = min % 60
+        return "± $hrs jam $remMin mnt"
+    }
+
     fun isImageName(name: String): Boolean {
         val ext = name.substringAfterLast('.', "").lowercase()
         return ext in setOf("jpg", "jpeg", "png", "webp")
@@ -2153,46 +2171,171 @@ object ComicTransferDialog {
         dialog.show()
     }
 
-    private fun downloadOtherFiles(context: Context, host: String, docs: List<SharedDoc>) {
-        val cancelled = AtomicBoolean(false)
-        val statusText = TextView(context).apply {
-            text = "Menyiapkan transfer..."
+    private class TransferProgressUi(
+        val dialog: AlertDialog,
+        val fileLabel: TextView,
+        val sizeLabel: TextView,
+        val speedLabel: TextView,
+        val percentLabel: TextView,
+        val progressBar: ProgressBar
+    )
+
+    private fun createProgressDialog(
+        context: Context,
+        title: String,
+        cancelled: AtomicBoolean
+    ): TransferProgressUi {
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(TransferUiUtil.surfaceBg)
+            setPadding(
+                TransferUiUtil.dp(context, 18),
+                TransferUiUtil.dp(context, 16),
+                TransferUiUtil.dp(context, 18),
+                TransferUiUtil.dp(context, 14)
+            )
+        }
+        val titleTv = TextView(context).apply {
+            text = title
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
             setTextColor(TransferUiUtil.titleColor)
         }
+        val fileTv = TextView(context).apply {
+            text = "Menyiapkan transfer..."
+            textSize = 13f
+            setTextColor(TransferUiUtil.titleColor)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            setPadding(0, TransferUiUtil.dp(context, 8), 0, TransferUiUtil.dp(context, 10))
+        }
         val progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
+            max = 1000
             progress = 0
+            isIndeterminate = false
         }
-        val layout = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 32, 48, 16)
-            addView(statusText)
-            addView(progressBar)
+        val statsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, TransferUiUtil.dp(context, 6), 0, 0)
         }
+        val sizeTv = TextView(context).apply {
+            text = "0 B"
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.titleColor)
+        }
+        val percentTv = TextView(context).apply {
+            text = "0%"
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.accentBlue)
+            gravity = Gravity.END
+        }
+        statsRow.addView(sizeTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        statsRow.addView(percentTv)
+
+        val speedTv = TextView(context).apply {
+            text = "Kecepatan: menghitung... • Sisa: menghitung..."
+            textSize = 12f
+            setTextColor(TransferUiUtil.subtitleColor)
+            setPadding(0, TransferUiUtil.dp(context, 4), 0, TransferUiUtil.dp(context, 14))
+        }
+        val cancelBtn = TransferUiUtil.makeActionButton(context, "Batal", TransferUiUtil.mutedGray)
+
+        root.addView(titleTv)
+        root.addView(fileTv)
+        root.addView(
+            progressBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, TransferUiUtil.dp(context, 10))
+        )
+        root.addView(statsRow)
+        root.addView(speedTv)
+        root.addView(
+            LinearLayout(context).apply {
+                gravity = Gravity.END
+                addView(cancelBtn)
+            }
+        )
 
         val dialog = AlertDialog.Builder(context)
-            .setTitle("Mengunduh File")
-            .setView(layout)
+            .setView(root)
             .setCancelable(true)
             .setOnCancelListener { cancelled.set(true) }
-            .setNegativeButton("Batal") { _, _ -> cancelled.set(true) }
             .create()
-            .showWithVisibleButtons()
+
+        cancelBtn.setOnClickListener {
+            cancelled.set(true)
+            dialog.dismiss()
+        }
+        dialog.show()
+        return TransferProgressUi(dialog, fileTv, sizeTv, speedTv, percentTv, progressBar)
+    }
+
+    private fun updateProgressUi(
+        ui: TransferProgressUi,
+        fileInfo: String,
+        doneBytes: Long,
+        totalBytes: Long,
+        speedBps: Double,
+        force: Boolean = false
+    ) {
+        val pct = if (totalBytes > 0L) ((doneBytes.toDouble() / totalBytes.toDouble()) * 100.0).coerceIn(0.0, 100.0) else 0.0
+        val barVal = if (totalBytes > 0L) (pct * 10.0).toInt().coerceIn(0, 1000) else 0
+        val sizeStr = if (totalBytes > 0L) {
+            "${TransferUiUtil.formatSize(doneBytes)} / ${TransferUiUtil.formatSize(totalBytes)}"
+        } else {
+            TransferUiUtil.formatSize(doneBytes)
+        }
+        val etaSec = if (totalBytes > doneBytes && speedBps > 1024.0) {
+            ((totalBytes - doneBytes) / speedBps).toLong()
+        } else {
+            -1L
+        }
+        val speedStr = if (speedBps > 0.0) {
+            "${TransferUiUtil.formatSpeed(speedBps)} • Sisa: ${TransferUiUtil.formatEta(etaSec)}"
+        } else if (force && doneBytes >= totalBytes && totalBytes > 0L) {
+            "Selesai!"
+        } else {
+            "Kecepatan: menghitung... • Sisa: menghitung..."
+        }
+        val pctText = if (totalBytes > 0L) "${pct.toInt()}%" else "..."
+
+        main.post {
+            if (!ui.dialog.isShowing) return@post
+            ui.fileLabel.text = fileInfo
+            ui.progressBar.isIndeterminate = totalBytes <= 0L
+            if (totalBytes > 0L) ui.progressBar.progress = barVal
+            ui.sizeLabel.text = sizeStr
+            ui.percentLabel.text = pctText
+            ui.speedLabel.text = speedStr
+        }
+    }
+
+    private fun downloadOtherFiles(context: Context, host: String, docs: List<SharedDoc>) {
+        val cancelled = AtomicBoolean(false)
+        val ui = createProgressDialog(context, "Mengunduh File", cancelled)
 
         Thread {
-            val total = docs.size
+            val totalFiles = docs.size
+            val totalBytes = docs.sumOf { if (it.size > 0L) it.size else 0L }
+            var transferredBytes = 0L
             var ok = 0
             var fail = 0
             var lastErr = ""
             val buffer = ByteArray(64 * 1024)
+            val startTimeMs = System.currentTimeMillis()
+            var lastUiMs = 0L
+            var smoothedSpeed = 0.0
+            var prevSampleBytes = 0L
+            var prevSampleMs = startTimeMs
 
             for ((idx, doc) in docs.withIndex()) {
                 if (cancelled.get()) break
-                val pct = if (total > 0) (idx * 100) / total else 0
-                main.post {
-                    progressBar.progress = pct
-                    statusText.text = "${idx + 1} / $total\n${doc.name}"
-                }
+                val fileLabel = "File ${idx + 1} / $totalFiles • ${doc.name}"
+                val expectedBytes = if (doc.size > 0L) doc.size else 0L
+                var fileStartBytes = transferredBytes
+                updateProgressUi(ui, fileLabel, transferredBytes, totalBytes, smoothedSpeed, force = true)
 
                 try {
                     val conn = (URL("http://$host/file?id=${doc.id}").openConnection() as HttpURLConnection).apply {
@@ -2208,11 +2351,32 @@ object ComicTransferDialog {
                     }
 
                     val safeName = TransferUiUtil.sanitizeFileName(doc.name)
+                    var fileBytes = 0L
                     conn.inputStream.use { input ->
-                        saveToPublicDownloads(context, safeName, input, buffer, cancelled)
+                        saveToPublicDownloads(context, safeName, input, buffer, cancelled) { chunk ->
+                            fileBytes += chunk
+                            transferredBytes += chunk
+                            val now = System.currentTimeMillis()
+                            if (now - lastUiMs >= 350L) {
+                                val dt = (now - prevSampleMs) / 1000.0
+                                if (dt >= 0.35) {
+                                    val inst = (transferredBytes - prevSampleBytes) / dt
+                                    smoothedSpeed = if (smoothedSpeed <= 0.0) inst else (smoothedSpeed * 0.65 + inst * 0.35)
+                                    prevSampleBytes = transferredBytes
+                                    prevSampleMs = now
+                                }
+                                lastUiMs = now
+                                updateProgressUi(ui, fileLabel, transferredBytes, totalBytes, smoothedSpeed)
+                            }
+                        }
                     }
                     conn.disconnect()
-                    if (!cancelled.get()) ok++
+                    if (!cancelled.get()) {
+                        if (expectedBytes > 0L && fileBytes < expectedBytes) {
+                            transferredBytes = fileStartBytes + expectedBytes
+                        }
+                        ok++
+                    }
                 } catch (e: Exception) {
                     lastErr = e.message ?: e.javaClass.simpleName
                     fail++
@@ -2220,7 +2384,7 @@ object ComicTransferDialog {
             }
 
             main.post {
-                dialog.dismiss()
+                if (ui.dialog.isShowing) ui.dialog.dismiss()
                 val errNote = if (fail > 0 && lastErr.isNotEmpty()) "\nError: $lastErr" else ""
                 val msg = if (cancelled.get()) {
                     "Transfer dibatalkan. Berhasil: $ok, Gagal: $fail$errNote"
@@ -2237,7 +2401,8 @@ object ComicTransferDialog {
         fileName: String,
         input: java.io.InputStream,
         buffer: ByteArray,
-        cancelled: AtomicBoolean
+        cancelled: AtomicBoolean,
+        onProgress: (Int) -> Unit
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
@@ -2253,6 +2418,7 @@ object ComicTransferDialog {
                     while (input.read(buffer).also { read = it } != -1) {
                         if (cancelled.get()) break
                         out.write(buffer, 0, read)
+                        onProgress(read)
                     }
                 }
             } ?: throw IllegalStateException("Gagal membuka output stream")
@@ -2264,12 +2430,28 @@ object ComicTransferDialog {
                 "TachiyomiTransfer"
             )
             dir.mkdirs()
-            val dest = File(dir, fileName)
+            val dest = run {
+                val candidate = File(dir, fileName)
+                if (!candidate.exists()) {
+                    candidate
+                } else {
+                    val base = fileName.substringBeforeLast('.', fileName)
+                    val ext = if ('.' in fileName) ".${fileName.substringAfterLast('.')}" else ""
+                    var idx = 1
+                    var next = File(dir, "$base ($idx)$ext")
+                    while (next.exists()) {
+                        idx++
+                        next = File(dir, "$base ($idx)$ext")
+                    }
+                    next
+                }
+            }
             BufferedOutputStream(FileOutputStream(dest)).use { out ->
                 var read: Int
                 while (input.read(buffer).also { read = it } != -1) {
                     if (cancelled.get()) break
                     out.write(buffer, 0, read)
+                    onProgress(read)
                 }
             }
             if (cancelled.get()) dest.delete()
@@ -2283,46 +2465,28 @@ object ComicTransferDialog {
         rootDir: UniFile
     ) {
         val cancelled = AtomicBoolean(false)
-        val statusText = TextView(context).apply {
-            text = "Menyiapkan transfer..."
-            setTextColor(TransferUiUtil.titleColor)
-        }
-        val progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 0
-        }
-        val layout = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 32, 48, 16)
-            addView(statusText)
-            addView(progressBar)
-        }
-
-        val dialog = AlertDialog.Builder(context)
-            .setTitle("Mengunduh Komik")
-            .setView(layout)
-            .setCancelable(true)
-            .setOnCancelListener { cancelled.set(true) }
-            .setNegativeButton("Batal") { _, _ -> cancelled.set(true) }
-            .create()
-            .showWithVisibleButtons()
+        val ui = createProgressDialog(context, "Mengunduh Komik", cancelled)
 
         Thread {
             val allFiles = chapters.flatMap { it.files }
-            val total = allFiles.size
+            val totalFiles = allFiles.size
+            val totalBytes = allFiles.sumOf { if (it.size > 0L) it.size else 0L }
+            var transferredBytes = 0L
             var ok = 0
             var fail = 0
             var lastErr = ""
             val buffer = ByteArray(64 * 1024)
+            val startTimeMs = System.currentTimeMillis()
+            var lastUiMs = 0L
+            var smoothedSpeed = 0.0
+            var prevSampleBytes = 0L
+            var prevSampleMs = startTimeMs
 
             for ((idx, rf) in allFiles.withIndex()) {
                 if (cancelled.get()) break
                 val name = rf.relPath.substringAfterLast('/')
-                val pct = if (total > 0) (idx * 100) / total else 0
-                main.post {
-                    progressBar.progress = pct
-                    statusText.text = "$idx / $total file ($pct%)\n$name"
-                }
+                val fileLabel = "File ${idx + 1} / $totalFiles • $name"
+                updateProgressUi(ui, fileLabel, transferredBytes, totalBytes, smoothedSpeed, force = true)
 
                 try {
                     val segments = rf.relPath.split("/").filter { it.isNotEmpty() }
@@ -2334,6 +2498,8 @@ object ComicTransferDialog {
                     val fileName = segments.last()
                     val existing = dir.findFile(fileName)
                     if (existing != null && existing.isFile && existing.length() == rf.size) {
+                        transferredBytes += if (rf.size > 0L) rf.size else 0L
+                        prevSampleBytes = transferredBytes
                         ok++
                         continue
                     }
@@ -2362,6 +2528,19 @@ object ComicTransferDialog {
                             while (input.read(buffer).also { read = it } != -1) {
                                 if (cancelled.get()) break
                                 out.write(buffer, 0, read)
+                                transferredBytes += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastUiMs >= 350L) {
+                                    val dt = (now - prevSampleMs) / 1000.0
+                                    if (dt >= 0.35) {
+                                        val inst = (transferredBytes - prevSampleBytes) / dt
+                                        smoothedSpeed = if (smoothedSpeed <= 0.0) inst else (smoothedSpeed * 0.65 + inst * 0.35)
+                                        prevSampleBytes = transferredBytes
+                                        prevSampleMs = now
+                                    }
+                                    lastUiMs = now
+                                    updateProgressUi(ui, fileLabel, transferredBytes, totalBytes, smoothedSpeed)
+                                }
                             }
                         }
                     }
@@ -2379,7 +2558,7 @@ object ComicTransferDialog {
             }
 
             main.post {
-                dialog.dismiss()
+                if (ui.dialog.isShowing) ui.dialog.dismiss()
                 val errNote = if (fail > 0 && lastErr.isNotEmpty()) "\nError: $lastErr" else ""
                 val msg = if (cancelled.get()) {
                     "Transfer dibatalkan. Berhasil: $ok, Gagal: $fail$errNote"
