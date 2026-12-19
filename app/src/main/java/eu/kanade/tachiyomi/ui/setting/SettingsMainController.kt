@@ -1,5 +1,8 @@
 package eu.kanade.tachiyomi.ui.setting
 
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
 import android.view.Menu
 import android.view.MenuInflater
 import android.view.MenuItem
@@ -71,6 +74,29 @@ class SettingsMainController : SettingsController() {
                 onClick { navigateTo(SettingsDownloadController()) }
             }
             preference {
+                key = "wifi_transfer"
+                iconRes = R.drawable.baseline_swap_calls_24
+                iconTint = tintColor
+                title = "Transfer Wi-Fi (Komik & File Lain)"
+                summary = "Kirim atau terima komik, chapter, APK, foto, video, dan file lain"
+                onClick {
+                    val act = activity ?: return@onClick
+                    val dirUri = preferences.downloadsDirectory().get()
+                    ComicTransferDialog.show(
+                        context = act,
+                        downloadsUriString = dirUri,
+                        onPickOtherFiles = {
+                            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "*/*"
+                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                            }
+                            startActivityForResult(intent, TRANSFER_PICK_FILES)
+                        }
+                    )
+                }
+            }
+            preference {
                 iconRes = R.drawable.ic_sync_24dp
                 iconTint = tintColor
                 titleRes = R.string.pref_category_tracking
@@ -116,11 +142,35 @@ class SettingsMainController : SettingsController() {
             }
         }
 
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?
+    ) {
+        if (requestCode == TRANSFER_PICK_FILES && data != null && resultCode == Activity.RESULT_OK) {
+            val act = activity ?: return
+            val uris = mutableListOf<Uri>()
+            val clip = data.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i).uri?.let { uris.add(it) }
+                }
+            } else {
+                data.data?.let { uris.add(it) }
+            }
+            if (uris.isNotEmpty()) {
+                ComicTransferDialog.startSharingPickedUris(act, uris)
+            }
+        }
+    }
+
     private fun navigateTo(controller: SettingsController) {
         router.pushController(controller.withFadeTransaction())
     }
 
     companion object {
         private const val URL_HELP = "https://mihon.app/docs/guides/troubleshooting/"
+        private const val TRANSFER_PICK_FILES = 105
     }
 }
