@@ -397,7 +397,7 @@ class PagerPageHolder(
                 setPanLimit(SubsamplingScaleImageView.PAN_LIMIT_INSIDE)
                 setMinimumScaleType(config.imageScaleType)
                 setMinimumDpi(90)
-                setMinimumTileDpi(180)
+                setMinimumTileDpi(160)
                 setCropBorders(config.imageCropBorders)
                 setOnImageEventListener(
                     object : SubsamplingScaleImageView.DefaultOnImageEventListener() {
