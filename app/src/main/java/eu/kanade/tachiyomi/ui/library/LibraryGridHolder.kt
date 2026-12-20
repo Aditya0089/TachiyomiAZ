@@ -37,9 +37,25 @@ open class LibraryGridHolder(
     var manga: Manga? = null
 
     // SY -->
+    private var cachedRadiusDp: Int = -1
+
     init {
         binding.playLayout.setOnClickListener {
             playButtonClicked()
+        }
+        binding.card.clipToOutline = true
+        applyCornerRadius()
+    }
+
+    private fun applyCornerRadius() {
+        val radiusDp = preferences.eh_library_corner_radius().get()
+        if (radiusDp != cachedRadiusDp) {
+            cachedRadiusDp = radiusDp
+            binding.card.radius = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP,
+                radiusDp.toFloat(),
+                view.context.resources.displayMetrics
+            )
         }
     }
     // SY <--
@@ -72,27 +88,18 @@ open class LibraryGridHolder(
         // set local visibility if its local manga
         binding.localText.visibleIf { item.manga.isLocal() }
 
-        binding.card.radius =
-            TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP,
-                preferences.eh_library_corner_radius().get().toFloat(),
-                view.context.resources.displayMetrics
-            )
+        applyCornerRadius()
 
         // SY -->
         binding.playLayout.isVisible = (item.manga.unread > 0 && item.startReadingButton)
         // SY <--
 
-        // Setting this via XML doesn't work
-        // For rounded corners
-        binding.card.clipToOutline = true
-
-        // Update the cover.
-        GlideApp.with(view.context).clear(binding.thumbnail)
+        // Update the cover without redundant clear() or crossfade overdraw.
         GlideApp.with(view.context)
             .load(item.manga.toMangaThumbnail())
             .diskCacheStrategy(DiskCacheStrategy.RESOURCE)
             .centerCrop()
+            .dontAnimate()
             .into(binding.thumbnail)
     }
 
