@@ -1,13 +1,20 @@
 package eu.kanade.tachiyomi.ui.setting
 
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.view.MotionEvent
 import android.content.ContentUris
 import android.content.pm.ApplicationInfo
 import android.graphics.drawable.Drawable
@@ -160,6 +167,68 @@ private object TransferUiUtil {
             cornerRadius = dp(context, radiusDp).toFloat()
             if (strokeColor != null) setStroke(dp(context, strokeWidthDp), strokeColor)
         }
+    }
+
+    /**
+     * Modern compact circular checkmark badge matching the approved 19dp white-ringed design.
+     */
+    fun makeCleanCheckView(context: Context, checked: Boolean, sizeDp: Int = 19): View {
+        val px = dp(context, sizeDp)
+        return object : View(context) {
+            var isChecked: Boolean = checked
+                set(value) {
+                    if (field != value) {
+                        field = value
+                        invalidate()
+                    }
+                }
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+            private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                color = Color.WHITE
+                strokeWidth = dp(context, 15) / 10f
+            }
+            private val checkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                color = Color.WHITE
+                strokeWidth = dp(context, 22) / 10f
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            private val checkPath = Path()
+
+            override fun onDraw(canvas: Canvas) {
+                val cx = width / 2f
+                val cy = height / 2f
+                val strokeHalf = ringPaint.strokeWidth / 2f
+                val r = (minOf(width, height) / 2f) - strokeHalf - 0.5f
+                if (r <= 0f) return
+                fillPaint.color = if (isChecked) Color.parseColor("#1B68C8") else Color.argb(62, 15, 23, 42)
+                canvas.drawCircle(cx, cy, r, fillPaint)
+                canvas.drawCircle(cx, cy, r, ringPaint)
+                if (isChecked) {
+                    checkPath.reset()
+                    checkPath.moveTo(cx - r * 0.42f, cy + r * 0.02f)
+                    checkPath.lineTo(cx - r * 0.12f, cy + r * 0.34f)
+                    checkPath.lineTo(cx + r * 0.46f, cy - r * 0.30f)
+                    canvas.drawPath(checkPath, checkPaint)
+                }
+            }
+        }.apply {
+            layoutParams = ViewGroup.LayoutParams(px, px)
+        }
+    }
+
+    fun makeDialogShell(context: Context, padH: Int = 18, padTop: Int = 18, padBot: Int = 14): LinearLayout {
+        return LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.WHITE, 20, context, Color.parseColor("#E2E8F0"), 1)
+            setPadding(dp(context, padH), dp(context, padTop), dp(context, padH), dp(context, padBot))
+        }
+    }
+
+    fun applyTransparentWindow(dialog: AlertDialog) {
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
     }
 
     fun makeCheckBadge(context: Context, checked: Boolean, sizeDp: Int = 24): TextView {
@@ -1004,41 +1073,334 @@ object ComicTransferDialog {
         downloadsUriString: String,
         onPickOtherFiles: () -> Unit
     ) {
-        val options = arrayOf(
-            "Kirim Komik (Server Wi-Fi)",
-            "Kirim Cadangan (Pustaka & Pengaturan)",
-            "Kirim File (APK, Video, Musik, Internal, SD Card)",
-            "Terima dari HP Lain (Auto-Deteksi)"
-        )
-        AlertDialog.Builder(context)
-            .setTitle("Transfer Wi-Fi")
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> {
-                        val rootDir = UniFile.fromUri(context, Uri.parse(downloadsUriString))
-                        if (rootDir == null || !rootDir.exists()) {
-                            Toast.makeText(context, "Folder download tidak ditemukan.", Toast.LENGTH_LONG).show()
-                        } else {
-                            startServerDialog(context, comicRoot = rootDir, docs = emptyList())
-                        }
+        val root = TransferUiUtil.makeDialogShell(context, padH = 16, padTop = 18, padBot = 12)
+        val header = TextView(context).apply {
+            text = "Transfer Wi-Fi"
+            textSize = 19f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0F172A"))
+        }
+        val sub = TextView(context).apply {
+            text = "Pilih mode kirim atau terima lewat Wi-Fi lokal"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#64748B"))
+            setPadding(0, TransferUiUtil.dp(context, 3), 0, TransferUiUtil.dp(context, 14))
+        }
+        root.addView(header)
+        root.addView(sub)
+
+        val dialogHolder = arrayOfNulls<AlertDialog>(1)
+
+        fun makeTileCard(
+            iconText: String,
+            iconBg: String,
+            iconFg: String,
+            title: String,
+            desc: String,
+            cardBg: String = "#F8FAFC",
+            borderHex: String = "#E2E8F0",
+            onClick: () -> Unit
+        ): LinearLayout {
+            return LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                background = TransferUiUtil.roundedBg(
+                    Color.parseColor(cardBg),
+                    14,
+                    context,
+                    Color.parseColor(borderHex),
+                    1
+                )
+                setPadding(
+                    TransferUiUtil.dp(context, 12),
+                    TransferUiUtil.dp(context, 12),
+                    TransferUiUtil.dp(context, 12),
+                    TransferUiUtil.dp(context, 12)
+                )
+                val badge = TextView(context).apply {
+                    text = iconText
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(Color.parseColor(iconFg))
+                    background = TransferUiUtil.roundedBg(Color.parseColor(iconBg), 10, context)
+                }
+                addView(
+                    badge,
+                    LinearLayout.LayoutParams(
+                        TransferUiUtil.dp(context, 34),
+                        TransferUiUtil.dp(context, 34)
+                    )
+                )
+                addView(
+                    TextView(context).apply {
+                        text = title
+                        textSize = 13.5f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(Color.parseColor("#0F172A"))
+                        setPadding(0, TransferUiUtil.dp(context, 9), 0, TransferUiUtil.dp(context, 2))
                     }
-                    1 -> createAndShareFullBackup(context)
-                    2 -> showBuiltInFileSender(context, onPickOtherFiles)
-                    3 -> startReceivePicker(context, downloadsUriString)
+                )
+                addView(
+                    TextView(context).apply {
+                        text = desc
+                        textSize = 11.2f
+                        setTextColor(Color.parseColor("#64748B"))
+                    }
+                )
+                setOnClickListener {
+                    dialogHolder[0]?.dismiss()
+                    onClick()
                 }
             }
-            .setNegativeButton("Batal", null)
+        }
+
+        fun makeWideCard(
+            iconText: String,
+            iconBg: String,
+            iconFg: String,
+            title: String,
+            desc: String,
+            cardBg: String,
+            borderHex: String,
+            onClick: () -> Unit
+        ): LinearLayout {
+            return LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = TransferUiUtil.roundedBg(
+                    Color.parseColor(cardBg),
+                    14,
+                    context,
+                    Color.parseColor(borderHex),
+                    1
+                )
+                setPadding(
+                    TransferUiUtil.dp(context, 12),
+                    TransferUiUtil.dp(context, 11),
+                    TransferUiUtil.dp(context, 12),
+                    TransferUiUtil.dp(context, 11)
+                )
+                val badge = TextView(context).apply {
+                    text = iconText
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(Color.parseColor(iconFg))
+                    background = TransferUiUtil.roundedBg(Color.parseColor(iconBg), 10, context)
+                }
+                addView(
+                    badge,
+                    LinearLayout.LayoutParams(
+                        TransferUiUtil.dp(context, 36),
+                        TransferUiUtil.dp(context, 36)
+                    )
+                )
+                addView(
+                    LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(TransferUiUtil.dp(context, 11), 0, 0, 0)
+                        addView(
+                            TextView(context).apply {
+                                text = title
+                                textSize = 13.5f
+                                setTypeface(typeface, Typeface.BOLD)
+                                setTextColor(Color.parseColor("#0F172A"))
+                            }
+                        )
+                        addView(
+                            TextView(context).apply {
+                                text = desc
+                                textSize = 11.2f
+                                setTextColor(Color.parseColor("#64748B"))
+                            }
+                        )
+                    },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                )
+                addView(
+                    TextView(context).apply {
+                        text = "›"
+                        textSize = 18f
+                        setTextColor(Color.parseColor("#94A3B8"))
+                    }
+                )
+                setOnClickListener {
+                    dialogHolder[0]?.dismiss()
+                    onClick()
+                }
+            }
+        }
+
+        val gridRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        gridRow.addView(
+            makeTileCard(
+                iconText = "BK",
+                iconBg = "#DBEAFE",
+                iconFg = "#1D4ED8",
+                title = "Kirim Komik",
+                desc = "Server Wi-Fi & CBZ",
+                onClick = {
+                    val rootDir = UniFile.fromUri(context, Uri.parse(downloadsUriString))
+                    if (rootDir == null || !rootDir.exists()) {
+                        Toast.makeText(context, "Folder download tidak ditemukan.", Toast.LENGTH_LONG).show()
+                    } else {
+                        startServerDialog(context, comicRoot = rootDir, docs = emptyList())
+                    }
+                }
+            ),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = TransferUiUtil.dp(context, 5)
+            }
+        )
+        gridRow.addView(
+            makeTileCard(
+                iconText = "FL",
+                iconBg = "#FFEDD5",
+                iconFg = "#C2410C",
+                title = "Kirim File",
+                desc = "APK, video, musik, dll",
+                onClick = { showBuiltInFileSender(context, onPickOtherFiles) }
+            ),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = TransferUiUtil.dp(context, 5)
+            }
+        )
+        root.addView(
+            gridRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = TransferUiUtil.dp(context, 10)
+            }
+        )
+        root.addView(
+            makeWideCard(
+                iconText = "CD",
+                iconBg = "#EDE9FE",
+                iconFg = "#6D28D9",
+                title = "Kirim Cadangan",
+                desc = "Pustaka, riwayat, & pengaturan",
+                cardBg = "#F5F3FF",
+                borderHex = "#DDD6FE",
+                onClick = { createAndShareFullBackup(context) }
+            ),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = TransferUiUtil.dp(context, 10)
+            }
+        )
+        root.addView(
+            makeWideCard(
+                iconText = "↓",
+                iconBg = "#D1FAE5",
+                iconFg = "#047857",
+                title = "Terima dari HP Lain",
+                desc = "Deteksi otomatis atau IP manual",
+                cardBg = "#ECFDF5",
+                borderHex = "#A7F3D0",
+                onClick = { startReceivePicker(context, downloadsUriString) }
+            )
+        )
+
+        val closeBtn = TextView(context).apply {
+            text = "Tutup"
+            textSize = 13.5f
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#475569"))
+            background = TransferUiUtil.roundedBg(Color.parseColor("#F1F5F9"), 10, context)
+            setPadding(0, TransferUiUtil.dp(context, 10), 0, TransferUiUtil.dp(context, 10))
+            setOnClickListener { dialogHolder[0]?.dismiss() }
+        }
+        root.addView(
+            closeBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = TransferUiUtil.dp(context, 14)
+            }
+        )
+
+        val dialog = AlertDialog.Builder(context)
+            .setView(root)
+            .setCancelable(true)
             .create()
-            .showWithVisibleButtons()
+        dialogHolder[0] = dialog
+        dialog.show()
+        TransferUiUtil.applyTransparentWindow(dialog)
     }
 
     private fun createAndShareFullBackup(context: Context) {
+        val root = TransferUiUtil.makeDialogShell(context, padH = 20, padTop = 22, padBot = 20).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val iconCircle = TextView(context).apply {
+            text = "↑"
+            textSize = 22f
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#6D28D9"))
+            background = TransferUiUtil.roundedBg(Color.parseColor("#EDE9FE"), 26, context, Color.parseColor("#DDD6FE"), 2)
+        }
+        root.addView(
+            iconCircle,
+            LinearLayout.LayoutParams(TransferUiUtil.dp(context, 52), TransferUiUtil.dp(context, 52))
+        )
+        root.addView(
+            TextView(context).apply {
+                text = "Menyiapkan Cadangan"
+                textSize = 17f
+                gravity = Gravity.CENTER
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.parseColor("#0F172A"))
+                setPadding(0, TransferUiUtil.dp(context, 12), 0, TransferUiUtil.dp(context, 4))
+            }
+        )
+        root.addView(
+            TextView(context).apply {
+                text = "Mengemas data pustaka menjadi file backup..."
+                textSize = 12.2f
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#64748B"))
+            }
+        )
+        val spinner = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+        }
+        root.addView(
+            spinner,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, TransferUiUtil.dp(context, 12)).apply {
+                topMargin = TransferUiUtil.dp(context, 14)
+                bottomMargin = TransferUiUtil.dp(context, 14)
+            }
+        )
+
+        fun makeMiniChip(label: String): TextView {
+            return TextView(context).apply {
+                text = label
+                textSize = 11.5f
+                gravity = Gravity.CENTER
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.parseColor("#5B21B6"))
+                background = TransferUiUtil.roundedBg(Color.parseColor("#F5F3FF"), 10, context, Color.parseColor("#DDD6FE"), 1)
+                setPadding(
+                    TransferUiUtil.dp(context, 8),
+                    TransferUiUtil.dp(context, 8),
+                    TransferUiUtil.dp(context, 8),
+                    TransferUiUtil.dp(context, 8)
+                )
+            }
+        }
+        val row1 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        row1.addView(makeMiniChip("Manga"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = TransferUiUtil.dp(context, 4) })
+        row1.addView(makeMiniChip("Kategori"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = TransferUiUtil.dp(context, 4) })
+        val row2 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        row2.addView(makeMiniChip("Riwayat & Bab"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = TransferUiUtil.dp(context, 4) })
+        row2.addView(makeMiniChip("Pengaturan"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = TransferUiUtil.dp(context, 4) })
+        root.addView(row1, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = TransferUiUtil.dp(context, 8) })
+        root.addView(row2, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
         val loading = AlertDialog.Builder(context)
-            .setTitle("Membuat Cadangan...")
-            .setMessage("Menyiapkan Manga, Kategori, Bab, Pelacakan, Riwayat, dan Pengaturan...")
+            .setView(root)
             .setCancelable(false)
             .create()
-            .showWithVisibleButtons()
+        loading.show()
+        TransferUiUtil.applyTransparentWindow(loading)
 
         Thread {
             try {
@@ -1120,37 +1482,101 @@ object ComicTransferDialog {
         val server = TransferHttpServer(context.applicationContext, comicRoot, docs, TransferUiUtil.HTTP_PORT)
         activeServer = server
 
-        val rootLayout = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(TransferUiUtil.surfaceBg)
-            setPadding(
-                TransferUiUtil.dp(context, 18),
-                TransferUiUtil.dp(context, 16),
-                TransferUiUtil.dp(context, 18),
-                TransferUiUtil.dp(context, 14)
-            )
-        }
+        val rootLayout = TransferUiUtil.makeDialogShell(context, padH = 18, padTop = 18, padBot = 16)
 
+        val activePill = TextView(context).apply {
+            text = "●  Server Wi-Fi Aktif"
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#047857"))
+            background = TransferUiUtil.roundedBg(Color.parseColor("#ECFDF5"), 999, context, Color.parseColor("#A7F3D0"), 1)
+            setPadding(TransferUiUtil.dp(context, 10), TransferUiUtil.dp(context, 4), TransferUiUtil.dp(context, 10), TransferUiUtil.dp(context, 4))
+        }
         val titleView = TextView(context).apply {
             text = if (comicRoot != null) "Mode Kirim Komik Aktif" else "Kirim ${docs.size} File Aktif"
             textSize = 18f
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(TransferUiUtil.titleColor)
+            setTextColor(Color.parseColor("#0F172A"))
+            setPadding(0, TransferUiUtil.dp(context, 10), 0, TransferUiUtil.dp(context, 2))
+        }
+        val subView = TextView(context).apply {
+            text = if (comicRoot != null) "Siap ditemukan otomatis oleh HP penerima" else "Siap diunduh lewat aplikasi atau Chrome"
+            textSize = 12.2f
+            setTextColor(Color.parseColor("#64748B"))
+        }
+
+        val infoCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = TransferUiUtil.roundedBg(Color.parseColor("#F8FAFC"), 12, context, Color.parseColor("#E2E8F0"), 1)
+            setPadding(TransferUiUtil.dp(context, 12), TransferUiUtil.dp(context, 10), TransferUiUtil.dp(context, 12), TransferUiUtil.dp(context, 10))
         }
         val statusView = TextView(context).apply {
             text = "Menyalakan server & deteksi otomatis..."
-            textSize = 14f
-            setTextColor(TransferUiUtil.titleColor)
-            setPadding(0, TransferUiUtil.dp(context, 10), 0, TransferUiUtil.dp(context, 14))
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#334155"))
         }
-        val stopBtn = TransferUiUtil.makeActionButton(context, "Stop Server", TransferUiUtil.mutedGray)
+        infoCard.addView(statusView)
 
+        val ipCard = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = TransferUiUtil.roundedBg(Color.parseColor("#EFF6FF"), 12, context, Color.parseColor("#BFDBFE"), 1)
+            setPadding(TransferUiUtil.dp(context, 12), TransferUiUtil.dp(context, 10), TransferUiUtil.dp(context, 10), TransferUiUtil.dp(context, 10))
+            visibility = View.GONE
+        }
+        val ipText = TextView(context).apply {
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#1E3A8A"))
+        }
+        var currentCopyValue = ""
+        val copyBtn = TextView(context).apply {
+            text = "Salin"
+            textSize = 11.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = TransferUiUtil.roundedBg(Color.parseColor("#1B68C8"), 8, context)
+            setPadding(TransferUiUtil.dp(context, 10), TransferUiUtil.dp(context, 6), TransferUiUtil.dp(context, 10), TransferUiUtil.dp(context, 6))
+            setOnClickListener {
+                if (currentCopyValue.isNotEmpty()) {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("Transfer Wi-Fi", currentCopyValue))
+                    Toast.makeText(context, "Disalin: $currentCopyValue", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        ipCard.addView(ipText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        ipCard.addView(copyBtn)
+
+        val stopBtn = TextView(context).apply {
+            text = "Stop Server"
+            textSize = 13.5f
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#B91C1C"))
+            background = TransferUiUtil.roundedBg(Color.parseColor("#FEF2F2"), 12, context, Color.parseColor("#FECACA"), 1)
+            setPadding(0, TransferUiUtil.dp(context, 11), 0, TransferUiUtil.dp(context, 11))
+        }
+
+        rootLayout.addView(activePill, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         rootLayout.addView(titleView)
-        rootLayout.addView(statusView)
+        rootLayout.addView(subView)
         rootLayout.addView(
-            LinearLayout(context).apply {
-                gravity = Gravity.END
-                addView(stopBtn)
+            infoCard,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = TransferUiUtil.dp(context, 12)
+            }
+        )
+        rootLayout.addView(
+            ipCard,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = TransferUiUtil.dp(context, 8)
+            }
+        )
+        rootLayout.addView(
+            stopBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = TransferUiUtil.dp(context, 14)
             }
         )
 
@@ -1170,46 +1596,49 @@ object ComicTransferDialog {
             dialog.dismiss()
         }
         dialog.show()
+        TransferUiUtil.applyTransparentWindow(dialog)
 
         server.start(
             onStarted = { addr ->
                 main.post {
                     statusView.text = if (comicRoot != null) {
-                        "Siap ditemukan otomatis!\n\n" +
-                            "Di HP penerima cukup buka:\nTransfer Wi-Fi → Terima dari HP Lain\n\n" +
-                            "IP cadangan (manual):\n$addr"
+                        "Di HP penerima cukup buka:\nTransfer Wi-Fi → Terima dari HP Lain"
                     } else {
-                        "Siap ditemukan otomatis!\n\n" +
-                            "Di HP penerima buka:\nTransfer Wi-Fi → Terima dari HP Lain\n\n" +
-                            "Atau buka di Chrome HP penerima:\nhttp://$addr"
+                        "Di HP penerima buka Transfer Wi-Fi → Terima dari HP Lain, atau buka tautan di bawah lewat Chrome."
                     }
+                    currentCopyValue = if (comicRoot != null) addr else "http://$addr"
+                    ipText.text = currentCopyValue
+                    ipCard.visibility = View.VISIBLE
                 }
             },
             onError = { err ->
                 main.post {
                     statusView.text = "Gagal menyalakan server: ${err.message}"
+                    ipCard.visibility = View.GONE
                 }
             }
         )
     }
 
     private fun startReceivePicker(context: Context, downloadsUriString: String) {
-        val rootLayout = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(TransferUiUtil.surfaceBg)
-            setPadding(
-                TransferUiUtil.dp(context, 16),
-                TransferUiUtil.dp(context, 16),
-                TransferUiUtil.dp(context, 16),
-                TransferUiUtil.dp(context, 14)
-            )
+        val rootLayout = TransferUiUtil.makeDialogShell(context, padH = 16, padTop = 18, padBot = 14)
+
+        val recvBadge = TextView(context).apply {
+            text = "◉  Pencarian Otomatis"
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#047857"))
+            background = TransferUiUtil.roundedBg(Color.parseColor("#ECFDF5"), 999, context, Color.parseColor("#A7F3D0"), 1)
+            setPadding(TransferUiUtil.dp(context, 10), TransferUiUtil.dp(context, 4), TransferUiUtil.dp(context, 10), TransferUiUtil.dp(context, 4))
         }
+        rootLayout.addView(recvBadge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         val titleView = TextView(context).apply {
             text = "Cari HP Pengirim"
             textSize = 18f
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(TransferUiUtil.titleColor)
+            setTextColor(Color.parseColor("#0F172A"))
+            setPadding(0, TransferUiUtil.dp(context, 8), 0, 0)
         }
         val scanStatus = TextView(context).apply {
             text = "Mencari HP pengirim di Wi-Fi / Hotspot..."
@@ -1303,7 +1732,7 @@ object ComicTransferDialog {
                     for (sender in found) {
                         val card = LinearLayout(context).apply {
                             orientation = LinearLayout.VERTICAL
-                            background = TransferUiUtil.roundedBg(Color.WHITE, 10, context, TransferUiUtil.accentBlue, 2)
+                            background = TransferUiUtil.roundedBg(Color.parseColor("#F8FAFC"), 12, context, Color.parseColor("#93C5FD"), 1)
                             setPadding(
                                 TransferUiUtil.dp(context, 12),
                                 TransferUiUtil.dp(context, 10),
@@ -2094,12 +2523,59 @@ object ComicTransferDialog {
         allSources: List<TransferSource>,
         downloadsUriString: String
     ) {
+        val loadRoot = TransferUiUtil.makeDialogShell(context, padH = 20, padTop = 22, padBot = 20).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val bookBadge = TextView(context).apply {
+            text = "BK"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#1D4ED8"))
+            background = TransferUiUtil.roundedBg(Color.parseColor("#DBEAFE"), 14, context, Color.parseColor("#BFDBFE"), 1)
+        }
+        loadRoot.addView(bookBadge, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 48), TransferUiUtil.dp(context, 48)))
+        loadRoot.addView(
+            TextView(context).apply {
+                text = "Memuat Chapter..."
+                textSize = 17f
+                gravity = Gravity.CENTER
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.parseColor("#0F172A"))
+                setPadding(0, TransferUiUtil.dp(context, 12), 0, TransferUiUtil.dp(context, 6))
+            }
+        )
+        loadRoot.addView(
+            TextView(context).apply {
+                text = "${selectedManga.size} komik"
+                textSize = 11.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.parseColor("#1D4ED8"))
+                background = TransferUiUtil.roundedBg(Color.parseColor("#EFF6FF"), 999, context, Color.parseColor("#BFDBFE"), 1)
+                setPadding(TransferUiUtil.dp(context, 12), TransferUiUtil.dp(context, 4), TransferUiUtil.dp(context, 12), TransferUiUtil.dp(context, 4))
+            }
+        )
+        loadRoot.addView(
+            ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, TransferUiUtil.dp(context, 12)).apply {
+                topMargin = TransferUiUtil.dp(context, 14)
+                bottomMargin = TransferUiUtil.dp(context, 8)
+            }
+        )
+        loadRoot.addView(
+            TextView(context).apply {
+                text = "Membaca daftar file unduhan dari HP pengirim..."
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#64748B"))
+            }
+        )
         val loading = AlertDialog.Builder(context)
-            .setTitle("Memuat Chapter...")
-            .setMessage("Membaca file unduhan untuk ${selectedManga.size} komik terpilih...")
+            .setView(loadRoot)
             .setCancelable(true)
             .create()
-            .showWithVisibleButtons()
+        loading.show()
+        TransferUiUtil.applyTransparentWindow(loading)
 
         Thread {
             try {
@@ -2699,10 +3175,133 @@ object ComicTransferDialog {
 
     private fun downloadOtherFiles(context: Context, host: String, docs: List<SharedDoc>) {
         val cancelled = AtomicBoolean(false)
-        val ui = createProgressDialog(context, "Mengunduh File", cancelled)
+
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(TransferUiUtil.surfaceBg)
+            setPadding(
+                TransferUiUtil.dp(context, 14),
+                TransferUiUtil.dp(context, 14),
+                TransferUiUtil.dp(context, 14),
+                TransferUiUtil.dp(context, 12)
+            )
+        }
+
+        val titleTv = TextView(context).apply {
+            text = "Mengunduh File (${docs.size} file)"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.titleColor)
+        }
+        val overallBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            progress = 0
+            isIndeterminate = false
+        }
+        val overallStatsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, TransferUiUtil.dp(context, 4), 0, 0)
+        }
+        val overallSizeTv = TextView(context).apply {
+            text = "0 B"
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.titleColor)
+        }
+        val overallPctTv = TextView(context).apply {
+            text = "0%"
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.accentBlue)
+        }
+        overallStatsRow.addView(overallSizeTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        overallStatsRow.addView(overallPctTv)
+
+        val overallSpeedTv = TextView(context).apply {
+            text = "Kecepatan: menghitung... • Sisa: menghitung..."
+            textSize = 12f
+            setTextColor(TransferUiUtil.subtitleColor)
+            setPadding(0, TransferUiUtil.dp(context, 2), 0, TransferUiUtil.dp(context, 8))
+        }
+
+        root.addView(titleTv)
+        root.addView(
+            overallBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, TransferUiUtil.dp(context, 8)).apply {
+                topMargin = TransferUiUtil.dp(context, 8)
+            }
+        )
+        root.addView(overallStatsRow)
+        root.addView(overallSpeedTv)
+
+        val scrollView = ScrollView(context)
+        val listContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val fileUiMap = HashMap<Int, ChapterDownloadCardUi>()
+
+        for ((idx, doc) in docs.withIndex()) {
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                background = TransferUiUtil.roundedBg(TransferUiUtil.cardBg, 8, context, TransferUiUtil.dividerColor, 1)
+                setPadding(
+                    TransferUiUtil.dp(context, 12),
+                    TransferUiUtil.dp(context, 8),
+                    TransferUiUtil.dp(context, 12),
+                    TransferUiUtil.dp(context, 8)
+                )
+            }
+            val fileTitle = TextView(context).apply {
+                text = "${idx + 1}. ${doc.name}"
+                textSize = 13f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(TransferUiUtil.titleColor)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val fileBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 1000
+                progress = 0
+            }
+            val sizeLabel = if (doc.size > 0L) TransferUiUtil.formatSize(doc.size) else "ukuran tidak diketahui"
+            val fileStatus = TextView(context).apply {
+                text = "Menunggu • $sizeLabel"
+                textSize = 11f
+                setTextColor(TransferUiUtil.subtitleColor)
+            }
+            card.addView(fileTitle)
+            card.addView(
+                fileBar,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, TransferUiUtil.dp(context, 6)).apply {
+                    topMargin = TransferUiUtil.dp(context, 4)
+                    bottomMargin = TransferUiUtil.dp(context, 3)
+                }
+            )
+            card.addView(fileStatus)
+            listContainer.addView(
+                card,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = TransferUiUtil.dp(context, 6)
+                }
+            )
+            fileUiMap[idx] = ChapterDownloadCardUi(fileBar, fileStatus)
+        }
+
+        scrollView.addView(listContainer)
+        root.addView(
+            scrollView,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, TransferUiUtil.dp(context, 320))
+        )
+
+        val dialog = AlertDialog.Builder(context)
+            .setView(root)
+            .setCancelable(false)
+            .setNegativeButton("Batal") { _, _ -> cancelled.set(true) }
+            .create()
+        dialog.showWithVisibleButtons()
 
         Thread {
-            val totalFiles = docs.size
             val totalBytes = docs.sumOf { if (it.size > 0L) it.size else 0L }
             var transferredBytes = 0L
             var ok = 0
@@ -2715,12 +3314,57 @@ object ComicTransferDialog {
             var prevSampleBytes = 0L
             var prevSampleMs = startTimeMs
 
+            fun postOverall(doneCount: Int) {
+                val pct = if (totalBytes > 0L) ((transferredBytes.coerceAtMost(totalBytes) * 100L) / totalBytes).toInt() else 0
+                val barVal = if (totalBytes > 0L) ((transferredBytes.coerceAtMost(totalBytes) * 1000L) / totalBytes).toInt() else 0
+                val sizeStr = if (totalBytes > 0L) {
+                    "${TransferUiUtil.formatSize(transferredBytes.coerceAtMost(totalBytes))} / ${TransferUiUtil.formatSize(totalBytes)}"
+                } else {
+                    TransferUiUtil.formatSize(transferredBytes)
+                }
+                val speedStr = if (smoothedSpeed > 0.0) {
+                    val etaText = if (totalBytes > 0L) {
+                        val remBytes = (totalBytes - transferredBytes).coerceAtLeast(0L)
+                        val etaSec = (remBytes / smoothedSpeed).toLong()
+                        TransferUiUtil.formatEta(etaSec)
+                    } else {
+                        "-"
+                    }
+                    "${TransferUiUtil.formatSpeed(smoothedSpeed)} • Sisa: $etaText"
+                } else {
+                    "Kecepatan: menghitung..."
+                }
+                main.post {
+                    if (!dialog.isShowing) return@post
+                    titleTv.text = "Mengunduh File ($doneCount / ${docs.size})"
+                    overallBar.isIndeterminate = totalBytes <= 0L
+                    if (totalBytes > 0L) overallBar.progress = barVal
+                    overallSizeTv.text = sizeStr
+                    overallPctTv.text = if (totalBytes > 0L) "$pct%" else ""
+                    overallSpeedTv.text = speedStr
+                }
+            }
+
             for ((idx, doc) in docs.withIndex()) {
-                if (cancelled.get()) break
-                val fileLabel = "File ${idx + 1} / $totalFiles • ${doc.name}"
+                if (cancelled.get()) {
+                    main.post {
+                        val ui = fileUiMap[idx] ?: return@post
+                        ui.statusLabel.text = "Dibatalkan"
+                        ui.statusLabel.setTextColor(TransferUiUtil.mutedGray)
+                    }
+                    continue
+                }
                 val expectedBytes = if (doc.size > 0L) doc.size else 0L
-                var fileStartBytes = transferredBytes
-                updateProgressUi(ui, fileLabel, transferredBytes, totalBytes, smoothedSpeed, force = true)
+                val fileStartBytes = transferredBytes
+                val totalLabel = if (expectedBytes > 0L) TransferUiUtil.formatSize(expectedBytes) else "?"
+
+                main.post {
+                    val ui = fileUiMap[idx] ?: return@post
+                    ui.progressBar.isIndeterminate = expectedBytes <= 0L
+                    ui.statusLabel.text = "Menghubungkan..."
+                    ui.statusLabel.setTextColor(TransferUiUtil.accentBlue)
+                }
+                postOverall(ok + fail)
 
                 try {
                     val conn = (URL("http://$host/file?id=${doc.id}").openConnection() as HttpURLConnection).apply {
@@ -2729,9 +3373,17 @@ object ComicTransferDialog {
                         requestMethod = "GET"
                     }
                     if (conn.responseCode != 200) {
-                        lastErr = "HTTP ${conn.responseCode}"
+                        val errMsg = "HTTP ${conn.responseCode}"
+                        lastErr = errMsg
                         fail++
                         conn.disconnect()
+                        main.post {
+                            val ui = fileUiMap[idx] ?: return@post
+                            ui.progressBar.isIndeterminate = false
+                            ui.statusLabel.text = "✗ Gagal • $errMsg"
+                            ui.statusLabel.setTextColor(Color.parseColor("#DC2626"))
+                        }
+                        postOverall(ok + fail)
                         continue
                     }
 
@@ -2742,7 +3394,7 @@ object ComicTransferDialog {
                             fileBytes += chunk
                             transferredBytes += chunk
                             val now = System.currentTimeMillis()
-                            if (now - lastUiMs >= 350L) {
+                            if (now - lastUiMs >= 250L) {
                                 val dt = (now - prevSampleMs) / 1000.0
                                 if (dt >= 0.35) {
                                     val inst = (transferredBytes - prevSampleBytes) / dt
@@ -2751,7 +3403,21 @@ object ComicTransferDialog {
                                     prevSampleMs = now
                                 }
                                 lastUiMs = now
-                                updateProgressUi(ui, fileLabel, transferredBytes, totalBytes, smoothedSpeed)
+                                val fPct = if (expectedBytes > 0L) ((fileBytes.coerceAtMost(expectedBytes) * 100L) / expectedBytes).toInt() else 0
+                                val fBar = if (expectedBytes > 0L) ((fileBytes.coerceAtMost(expectedBytes) * 1000L) / expectedBytes).toInt() else 0
+                                val fText = if (expectedBytes > 0L) {
+                                    "Mengunduh... ${TransferUiUtil.formatSize(fileBytes.coerceAtMost(expectedBytes))} / $totalLabel ($fPct%)"
+                                } else {
+                                    "Mengunduh... ${TransferUiUtil.formatSize(fileBytes)}"
+                                }
+                                main.post {
+                                    val ui = fileUiMap[idx] ?: return@post
+                                    ui.progressBar.isIndeterminate = expectedBytes <= 0L
+                                    if (expectedBytes > 0L) ui.progressBar.progress = fBar
+                                    ui.statusLabel.text = fText
+                                    ui.statusLabel.setTextColor(TransferUiUtil.accentBlue)
+                                }
+                                postOverall(ok + fail)
                             }
                         }
                     }
@@ -2761,15 +3427,39 @@ object ComicTransferDialog {
                             transferredBytes = fileStartBytes + expectedBytes
                         }
                         ok++
+                        val doneSize = TransferUiUtil.formatSize(if (fileBytes > 0L) fileBytes else expectedBytes)
+                        main.post {
+                            val ui = fileUiMap[idx] ?: return@post
+                            ui.progressBar.isIndeterminate = false
+                            ui.progressBar.progress = 1000
+                            ui.statusLabel.text = "✓ Selesai • $doneSize"
+                            ui.statusLabel.setTextColor(Color.parseColor("#16A34A"))
+                        }
+                    } else {
+                        main.post {
+                            val ui = fileUiMap[idx] ?: return@post
+                            ui.progressBar.isIndeterminate = false
+                            ui.statusLabel.text = "Dibatalkan"
+                            ui.statusLabel.setTextColor(TransferUiUtil.mutedGray)
+                        }
                     }
+                    postOverall(ok + fail)
                 } catch (e: Exception) {
-                    lastErr = e.message ?: e.javaClass.simpleName
+                    val errMsg = e.message ?: e.javaClass.simpleName
+                    lastErr = errMsg
                     fail++
+                    main.post {
+                        val ui = fileUiMap[idx] ?: return@post
+                        ui.progressBar.isIndeterminate = false
+                        ui.statusLabel.text = "✗ Gagal • $errMsg"
+                        ui.statusLabel.setTextColor(Color.parseColor("#DC2626"))
+                    }
+                    postOverall(ok + fail)
                 }
             }
 
             main.post {
-                if (ui.dialog.isShowing) ui.dialog.dismiss()
+                if (dialog.isShowing) dialog.dismiss()
                 val errNote = if (fail > 0 && lastErr.isNotEmpty()) "\nError: $lastErr" else ""
                 val msg = if (cancelled.get()) {
                     "Transfer dibatalkan. Berhasil: $ok, Gagal: $fail$errNote"
