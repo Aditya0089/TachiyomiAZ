@@ -2885,139 +2885,227 @@ object ComicTransferDialog {
 
     private fun showOtherFilesPicker(context: Context, host: String, docs: List<SharedDoc>) {
         val checkedDocs = docs.toMutableSet()
+        var activeFilter = "ALL"
 
-        val rootLayout = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(TransferUiUtil.surfaceBg)
-            setPadding(
-                TransferUiUtil.dp(context, 14),
-                TransferUiUtil.dp(context, 14),
-                TransferUiUtil.dp(context, 14),
-                TransferUiUtil.dp(context, 12)
-            )
+        fun docCategory(name: String): String {
+            val ext = name.substringAfterLast('.', "").lowercase()
+            return when (ext) {
+                "apk", "apks", "xapk" -> "APK"
+                "mp4", "mkv", "avi", "mov", "webm", "3gp" -> "VID"
+                "mp3", "m4a", "flac", "wav", "ogg", "aac" -> "MP3"
+                "jpg", "jpeg", "png", "webp", "gif", "bmp" -> "IMG"
+                else -> "FILE"
+            }
         }
 
+        fun docTileColors(cat: String): Pair<String, String> = when (cat) {
+            "APK" -> "#EEF2FF" to "#4338CA"
+            "VID" -> "#E0F2FE" to "#0369A1"
+            "MP3" -> "#FFE4E6" to "#BE123C"
+            "IMG" -> "#FEF3C7" to "#B45309"
+            else -> "#F1F5F9" to "#475569"
+        }
+
+        val rootLayout = TransferUiUtil.makeDialogShell(context, padH = 18, padTop = 18, padBot = 14)
+
+        val topRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         val header = TextView(context).apply {
-            text = "Pilih File (${docs.size})"
-            textSize = 18f
+            text = "Pilih File (${checkedDocs.size})"
+            textSize = 17.5f
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(TransferUiUtil.titleColor)
+            setTextColor(Color.parseColor("#0F172A"))
         }
-        rootLayout.addView(header)
+        val toggleAllBtn = TextView(context).apply {
+            text = "Batal semua"
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#1B68C8"))
+            setPadding(TransferUiUtil.dp(context, 8), TransferUiUtil.dp(context, 4), 0, TransferUiUtil.dp(context, 4))
+        }
+        topRow.addView(header, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        topRow.addView(toggleAllBtn)
+        rootLayout.addView(topRow)
+
+        val filterRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, TransferUiUtil.dp(context, 10), 0, TransferUiUtil.dp(context, 4))
+        }
+        val filters = listOf("ALL" to "Semua", "APK" to "APK", "VID" to "Video", "MP3" to "Musik", "IMG" to "Gambar")
+        val filterViews = mutableListOf<Pair<String, TextView>>()
+
+        fun filteredDocs(): List<SharedDoc> =
+            if (activeFilter == "ALL") docs else docs.filter { docCategory(it.name) == activeFilter }
 
         val listView = ListView(context).apply {
-            divider = null
-            dividerHeight = TransferUiUtil.dp(context, 6)
+            divider = ColorDrawable(Color.parseColor("#F1F5F9"))
+            dividerHeight = TransferUiUtil.dp(context, 1)
         }
-        val downloadBtn = TransferUiUtil.makeActionButton(context, "Unduh (${docs.size})", TransferUiUtil.accentBlue)
-        val cancelBtn = TransferUiUtil.makeActionButton(context, "Batal", TransferUiUtil.mutedGray)
+
+        val downloadBtn = TextView(context).apply {
+            textSize = 13.5f
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = TransferUiUtil.roundedBg(Color.parseColor("#0F172A"), 12, context)
+            setPadding(0, TransferUiUtil.dp(context, 12), 0, TransferUiUtil.dp(context, 12))
+        }
+        val cancelBtn = TextView(context).apply {
+            text = "Batal"
+            textSize = 12.8f
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#64748B"))
+            setPadding(0, TransferUiUtil.dp(context, 8), 0, TransferUiUtil.dp(context, 2))
+        }
+
+        fun updateSummary() {
+            val totalBytes = checkedDocs.sumOf { it.size }
+            header.text = "Pilih File (${checkedDocs.size})"
+            if (checkedDocs.isNotEmpty()) {
+                downloadBtn.text = "Unduh ${checkedDocs.size} file — ${TransferUiUtil.formatSize(totalBytes)}"
+                downloadBtn.alpha = 1f
+            } else {
+                downloadBtn.text = "Pilih minimal 1 file"
+                downloadBtn.alpha = 0.45f
+            }
+            toggleAllBtn.text = if (checkedDocs.size == docs.size) "Batal semua" else "Pilih semua"
+        }
 
         val adapter = object : BaseAdapter() {
-            override fun getCount(): Int = docs.size
-            override fun getItem(position: Int): SharedDoc = docs[position]
-            override fun getItemId(position: Int): Long = position.toLong()
+            override fun getCount(): Int = filteredDocs().size
+            override fun getItem(position: Int): SharedDoc = filteredDocs()[position]
+            override fun getItemId(position: Int): Long = filteredDocs()[position].id.toLong()
 
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val doc = docs[position]
+                val doc = filteredDocs()[position]
                 val isChecked = doc in checkedDocs
-                val card = LinearLayout(context).apply {
+                val cat = docCategory(doc.name)
+                val (tileBg, tileFg) = docTileColors(cat)
+
+                val row = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    background = TransferUiUtil.roundedBg(
-                        TransferUiUtil.cardBg,
-                        8,
-                        context,
-                        if (isChecked) TransferUiUtil.accentBlue else TransferUiUtil.dividerColor,
-                        if (isChecked) 2 else 1
-                    )
+                    setBackgroundColor(if (isChecked) Color.parseColor("#F8FBFF") else Color.TRANSPARENT)
                     setPadding(
-                        TransferUiUtil.dp(context, 12),
+                        TransferUiUtil.dp(context, 4),
                         TransferUiUtil.dp(context, 10),
-                        TransferUiUtil.dp(context, 10),
+                        TransferUiUtil.dp(context, 4),
                         TransferUiUtil.dp(context, 10)
                     )
                 }
-                val textCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-                val nameTv = TextView(context).apply {
-                    text = doc.name
-                    textSize = 13f
-                    setTextColor(TransferUiUtil.titleColor)
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
+                val tile = TextView(context).apply {
+                    text = cat
+                    textSize = 10f
+                    gravity = Gravity.CENTER
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(Color.parseColor(tileFg))
+                    background = TransferUiUtil.roundedBg(Color.parseColor(tileBg), 10, context)
                 }
-                val sizeTv = TextView(context).apply {
-                    text = TransferUiUtil.formatSize(doc.size)
-                    textSize = 11f
-                    setTextColor(TransferUiUtil.subtitleColor)
+                row.addView(tile, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 36), TransferUiUtil.dp(context, 36)))
+
+                val textCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(TransferUiUtil.dp(context, 10), 0, TransferUiUtil.dp(context, 8), 0)
                 }
-                textCol.addView(nameTv)
-                textCol.addView(sizeTv)
-                card.addView(
-                    textCol,
-                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        rightMargin = TransferUiUtil.dp(context, 8)
+                textCol.addView(
+                    TextView(context).apply {
+                        text = doc.name
+                        textSize = 13f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(Color.parseColor("#0F172A"))
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
                     }
                 )
-                val badge = TransferUiUtil.makeCheckBadge(context, isChecked, 24)
-                card.addView(badge, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 24), TransferUiUtil.dp(context, 24)))
-
-                card.setOnClickListener {
-                    if (doc in checkedDocs) checkedDocs.remove(doc)
-                    else checkedDocs.add(doc)
-                    val now = doc in checkedDocs
-                    card.background = TransferUiUtil.roundedBg(
-                        TransferUiUtil.cardBg,
-                        8,
-                        context,
-                        if (now) TransferUiUtil.accentBlue else TransferUiUtil.dividerColor,
-                        if (now) 2 else 1
-                    )
-                    if (now) {
-                        badge.text = "✓"
-                        badge.setTextColor(Color.WHITE)
-                        badge.background = TransferUiUtil.roundedBg(TransferUiUtil.accentBlue, 12, context, Color.WHITE, 1)
-                    } else {
-                        badge.text = ""
-                        badge.setTextColor(Color.TRANSPARENT)
-                        badge.background = TransferUiUtil.roundedBg(Color.parseColor("#E6FFFFFF"), 12, context, TransferUiUtil.uncheckedBorder, 2)
+                textCol.addView(
+                    TextView(context).apply {
+                        text = "${TransferUiUtil.formatSize(doc.size)} · $cat"
+                        textSize = 11.2f
+                        setTextColor(Color.parseColor("#64748B"))
                     }
-                    downloadBtn.text = "Unduh (${checkedDocs.size})"
+                )
+                row.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                val badge = TransferUiUtil.makeCleanCheckView(context, isChecked, 19)
+                row.addView(badge, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 19), TransferUiUtil.dp(context, 19)))
+
+                row.setOnClickListener {
+                    if (doc in checkedDocs) checkedDocs.remove(doc) else checkedDocs.add(doc)
+                    notifyDataSetChanged()
+                    updateSummary()
                 }
-                return card
+                return row
             }
         }
-        listView.adapter = adapter
 
-        val listHeight = (context.resources.displayMetrics.heightPixels * 0.5).toInt()
+        fun updateFilterTabs() {
+            for ((code, tv) in filterViews) {
+                val selected = code == activeFilter
+                tv.setTextColor(Color.parseColor(if (selected) "#0F172A" else "#64748B"))
+                tv.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                tv.background = if (selected) {
+                    TransferUiUtil.roundedBg(Color.parseColor("#EEF2F6"), 8, context)
+                } else {
+                    null
+                }
+            }
+        }
+
+        for ((code, label) in filters) {
+            val tv = TextView(context).apply {
+                text = label
+                textSize = 11.8f
+                setPadding(TransferUiUtil.dp(context, 9), TransferUiUtil.dp(context, 5), TransferUiUtil.dp(context, 9), TransferUiUtil.dp(context, 5))
+                setOnClickListener {
+                    activeFilter = code
+                    updateFilterTabs()
+                    adapter.notifyDataSetChanged()
+                }
+            }
+            filterViews.add(code to tv)
+            filterRow.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = TransferUiUtil.dp(context, 4)
+            })
+        }
+        val filterScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(filterRow)
+        }
+        rootLayout.addView(filterScroll)
+        rootLayout.addView(
+            View(context).apply { setBackgroundColor(Color.parseColor("#E2E8F0")) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, TransferUiUtil.dp(context, 1))
+        )
+
+        listView.adapter = adapter
+        updateFilterTabs()
+        updateSummary()
+
+        val listHeight = (context.resources.displayMetrics.heightPixels * 0.44).toInt()
         rootLayout.addView(
             listView,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, listHeight).apply {
-                topMargin = TransferUiUtil.dp(context, 8)
+                topMargin = TransferUiUtil.dp(context, 4)
+                bottomMargin = TransferUiUtil.dp(context, 10)
             }
         )
+        rootLayout.addView(downloadBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        rootLayout.addView(cancelBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        val bottomRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-            addView(cancelBtn)
-            addView(
-                downloadBtn,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    leftMargin = TransferUiUtil.dp(context, 8)
-                }
-            )
+        toggleAllBtn.setOnClickListener {
+            if (checkedDocs.size == docs.size) checkedDocs.clear() else checkedDocs.addAll(docs)
+            adapter.notifyDataSetChanged()
+            updateSummary()
         }
-        rootLayout.addView(
-            bottomRow,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = TransferUiUtil.dp(context, 10)
-            }
-        )
 
         val dialog = AlertDialog.Builder(context)
             .setView(rootLayout)
             .setCancelable(true)
             .create()
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
 
         cancelBtn.setOnClickListener { dialog.dismiss() }
         downloadBtn.setOnClickListener {
@@ -4081,22 +4169,12 @@ object ComicTransferDialog {
         }
     }
 
-    private fun makeSquareCheckCorner(context: Context, checked: Boolean, sizeDp: Int = 20): TextView {
+    private fun makeSquareCheckCorner(context: Context, checked: Boolean, sizeDp: Int = 19): View {
         val sz = TransferUiUtil.dp(context, sizeDp)
-        return TextView(context).apply {
-            text = if (checked) "✓" else ""
-            textSize = 11.5f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(if (checked) Color.WHITE else Color.TRANSPARENT)
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(if (checked) TransferUiUtil.accentBlue else Color.argb(110, 15, 23, 42))
-                setStroke(TransferUiUtil.dp(context, 2), Color.WHITE)
-            }
+        return TransferUiUtil.makeCleanCheckView(context, checked, sizeDp).apply {
             layoutParams = FrameLayout.LayoutParams(sz, sz, Gravity.TOP or Gravity.END).apply {
-                topMargin = TransferUiUtil.dp(context, 5)
-                marginEnd = TransferUiUtil.dp(context, 5)
+                topMargin = TransferUiUtil.dp(context, 6)
+                marginEnd = TransferUiUtil.dp(context, 6)
             }
         }
     }
@@ -4773,10 +4851,10 @@ object ComicTransferDialog {
                 row.addView(infoCol)
 
                 if (!entry.isFolder) {
-                    val badge = TransferUiUtil.makeCheckBadge(context, checked, 22).apply {
+                    val badge = TransferUiUtil.makeCleanCheckView(context, checked, 19).apply {
                         layoutParams = LinearLayout.LayoutParams(
-                            TransferUiUtil.dp(context, 22),
-                            TransferUiUtil.dp(context, 22)
+                            TransferUiUtil.dp(context, 19),
+                            TransferUiUtil.dp(context, 19)
                         ).apply { marginStart = TransferUiUtil.dp(context, 8) }
                     }
                     row.addView(badge)
