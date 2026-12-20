@@ -352,6 +352,8 @@ open class BrowseSourceController(bundle: Bundle) :
                 }
             }
         recycler.setHasFixedSize(true)
+        recycler.setItemViewCacheSize(24)
+        recycler.itemAnimator = null
         recycler.adapter = adapter
 
         binding.catalogueView.addView(recycler, 1)
