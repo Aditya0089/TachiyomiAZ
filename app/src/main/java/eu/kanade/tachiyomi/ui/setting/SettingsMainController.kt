@@ -77,8 +77,7 @@ class SettingsMainController : SettingsController() {
                 key = "wifi_transfer"
                 iconRes = R.drawable.baseline_swap_calls_24
                 iconTint = tintColor
-                title = "Transfer Wi-Fi (Komik & File Lain)"
-                summary = "Kirim atau terima komik, chapter, APK, foto, video, dan file lain"
+                title = "Transfer Wi-Fi"
                 onClick {
                     val act = activity ?: return@onClick
                     val dirUri = preferences.downloadsDirectory().get()
