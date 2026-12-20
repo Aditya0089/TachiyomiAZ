@@ -8,6 +8,9 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.content.ContentUris
+import android.content.pm.ApplicationInfo
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -1004,7 +1007,7 @@ object ComicTransferDialog {
         val options = arrayOf(
             "Kirim Komik (Server Wi-Fi)",
             "Kirim Cadangan (Pustaka & Pengaturan)",
-            "Kirim File Lain (APK, Foto, Video, dll.)",
+            "Kirim File (APK, Video, Musik, Internal, SD Card)",
             "Terima dari HP Lain (Auto-Deteksi)"
         )
         AlertDialog.Builder(context)
@@ -1020,7 +1023,7 @@ object ComicTransferDialog {
                         }
                     }
                     1 -> createAndShareFullBackup(context)
-                    2 -> onPickOtherFiles()
+                    2 -> showBuiltInFileSender(context, onPickOtherFiles)
                     3 -> startReceivePicker(context, downloadsUriString)
                 }
             }
@@ -3309,5 +3312,1316 @@ object ComicTransferDialog {
             .removePrefix("https://")
             .trimEnd('/')
         return if (":" in trimmed) trimmed else "$trimmed:${TransferUiUtil.HTTP_PORT}"
+    }
+
+    private enum class SenderTab(val label: String) {
+        APK("APK"),
+        VIDEO("Video"),
+        MUSIC("Musik"),
+        IMAGE("Gambar"),
+        INTERNAL("Internal"),
+        SDCARD("SD Card")
+    }
+
+    private enum class ApkFilter(val label: String) {
+        ALL("Semua"),
+        INSTALLED("Terpasang"),
+        FILE("File APK")
+    }
+
+    private data class SenderEntry(
+        val key: String,
+        val name: String,
+        val subtitle: String,
+        val size: Long,
+        val uri: Uri?,
+        val file: File?,
+        val isFolder: Boolean = false,
+        val packageName: String? = null,
+        val apkPath: String? = null,
+        val isApkFile: Boolean = false,
+        val mediaId: Long = -1L,
+        val albumId: Long = -1L,
+        val durationMs: Long = 0L,
+        val mediaType: String = "other",
+        val exportName: String = name
+    )
+
+    private fun detectSdCardRoot(context: Context): File? {
+        return try {
+            val dirs = context.getExternalFilesDirs(null)
+            for (d in dirs) {
+                if (d == null) continue
+                val path = d.absolutePath
+                val marker = "/Android/data/"
+                val idx = path.indexOf(marker)
+                if (idx > 0) {
+                    val rootPath = path.substring(0, idx)
+                    val rootFile = File(rootPath)
+                    if (rootFile.absolutePath != Environment.getExternalStorageDirectory().absolutePath && rootFile.exists()) {
+                        return rootFile
+                    }
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun formatDurationMs(ms: Long): String {
+        if (ms <= 0L) return ""
+        val totalSec = ms / 1000L
+        val m = totalSec / 60L
+        val s = totalSec % 60L
+        val h = m / 60L
+        return if (h > 0) String.format("%d:%02d:%02d", h, m % 60L, s) else String.format("%d:%02d", m, s)
+    }
+
+    private fun formatSizeShort(bytes: Long): String {
+        if (bytes < 0L) return "-"
+        val kb = 1024.0
+        val mb = kb * 1024.0
+        val gb = mb * 1024.0
+        return when {
+            bytes >= gb -> String.format("%.2f GB", bytes / gb)
+            bytes >= mb -> String.format("%.1f MB", bytes / mb)
+            bytes >= kb -> String.format("%.0f KB", bytes / kb)
+            else -> "$bytes B"
+        }
+    }
+
+    private fun makeSquareCheckCorner(context: Context, checked: Boolean, sizeDp: Int = 20): TextView {
+        val sz = TransferUiUtil.dp(context, sizeDp)
+        return TextView(context).apply {
+            text = if (checked) "✓" else ""
+            textSize = 11.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(if (checked) Color.WHITE else Color.TRANSPARENT)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (checked) TransferUiUtil.accentBlue else Color.argb(110, 15, 23, 42))
+                setStroke(TransferUiUtil.dp(context, 2), Color.WHITE)
+            }
+            layoutParams = FrameLayout.LayoutParams(sz, sz, Gravity.TOP or Gravity.END).apply {
+                topMargin = TransferUiUtil.dp(context, 5)
+                marginEnd = TransferUiUtil.dp(context, 5)
+            }
+        }
+    }
+
+    private fun showBuiltInFileSender(
+        context: Context,
+        onPickOtherFiles: () -> Unit
+    ) {
+        val sdRoot = detectSdCardRoot(context)
+        val internalRoot = Environment.getExternalStorageDirectory()
+        val selected = LinkedHashMap<String, SharedDoc>()
+        var currentTab = SenderTab.APK
+        var apkFilter = ApkFilter.ALL
+        var showSystemApps = false
+        var currentDir: File = internalRoot
+        var currentItems: List<SenderEntry> = emptyList()
+        var filteredItems: List<SenderEntry> = emptyList()
+        var searchQuery = ""
+        val loadExecutor = Executors.newSingleThreadExecutor()
+        val thumbExecutor = Executors.newFixedThreadPool(2)
+        val thumbCache = LruCache<String, Bitmap>(72)
+        val iconCache = LruCache<String, Drawable>(120)
+        val mainHandler = Handler(Looper.getMainLooper())
+        val isClosed = AtomicBoolean(false)
+
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(TransferUiUtil.surfaceBg)
+            setPadding(
+                TransferUiUtil.dp(context, 12),
+                TransferUiUtil.dp(context, 12),
+                TransferUiUtil.dp(context, 12),
+                TransferUiUtil.dp(context, 10)
+            )
+        }
+
+        // Title bar
+        val titleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, TransferUiUtil.dp(context, 8))
+        }
+        val titleTv = TextView(context).apply {
+            text = "Kirim File"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.titleColor)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val sysPickerBtn = TextView(context).apply {
+            text = "File Sistem"
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.accentBlue)
+            background = TransferUiUtil.roundedBg(TransferUiUtil.badgeBg, 14, context)
+            setPadding(
+                TransferUiUtil.dp(context, 10),
+                TransferUiUtil.dp(context, 6),
+                TransferUiUtil.dp(context, 10),
+                TransferUiUtil.dp(context, 6)
+            )
+        }
+        titleRow.addView(titleTv)
+        titleRow.addView(sysPickerBtn)
+        root.addView(titleRow)
+
+        // Category tab chips
+        val tabScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = TransferUiUtil.dp(context, 8) }
+        }
+        val tabContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        tabScroll.addView(tabContainer)
+        root.addView(tabScroll)
+
+        // Search box
+        val searchBox = EditText(context).apply {
+            hint = "Cari nama file atau aplikasi..."
+            textSize = 13f
+            setSingleLine(true)
+            setTextColor(TransferUiUtil.titleColor)
+            setHintTextColor(TransferUiUtil.subtitleColor)
+            background = TransferUiUtil.roundedBg(TransferUiUtil.cardBg, 10, context, TransferUiUtil.dividerColor, 1)
+            setPadding(
+                TransferUiUtil.dp(context, 12),
+                TransferUiUtil.dp(context, 8),
+                TransferUiUtil.dp(context, 12),
+                TransferUiUtil.dp(context, 8)
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = TransferUiUtil.dp(context, 6) }
+        }
+        root.addView(searchBox)
+
+        // Dynamic sub-bar (APK filter pills + System toggle OR folder path + Back/Select All)
+        val subBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(0, 0, 0, TransferUiUtil.dp(context, 6))
+        }
+        root.addView(subBar)
+
+        // Content area (GridView for APK/Video/Music/Image, ListView for Internal/SD Card)
+        val contentFrame = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                TransferUiUtil.dp(context, 380)
+            )
+        }
+        val gridView = GridView(context).apply {
+            numColumns = 4
+            horizontalSpacing = TransferUiUtil.dp(context, 7)
+            verticalSpacing = TransferUiUtil.dp(context, 7)
+            stretchMode = GridView.STRETCH_COLUMN_WIDTH
+            isFastScrollEnabled = true
+            clipToPadding = false
+            setPadding(0, 0, 0, TransferUiUtil.dp(context, 4))
+        }
+        val listView = ListView(context).apply {
+            divider = null
+            dividerHeight = TransferUiUtil.dp(context, 4)
+            isFastScrollEnabled = true
+            visibility = View.GONE
+        }
+        val emptyTv = TextView(context).apply {
+            gravity = Gravity.CENTER
+            textSize = 13f
+            setTextColor(TransferUiUtil.subtitleColor)
+            visibility = View.GONE
+            setPadding(TransferUiUtil.dp(context, 16), 0, TransferUiUtil.dp(context, 16), 0)
+        }
+        val loadingPb = ProgressBar(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        contentFrame.addView(gridView)
+        contentFrame.addView(listView)
+        contentFrame.addView(emptyTv)
+        contentFrame.addView(loadingPb)
+        root.addView(contentFrame)
+
+        // Bottom selection summary bar
+        val bottomBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = TransferUiUtil.roundedBg(TransferUiUtil.cardBg, 12, context, TransferUiUtil.dividerColor, 1)
+            setPadding(
+                TransferUiUtil.dp(context, 12),
+                TransferUiUtil.dp(context, 8),
+                TransferUiUtil.dp(context, 10),
+                TransferUiUtil.dp(context, 8)
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = TransferUiUtil.dp(context, 8) }
+        }
+        val summaryTv = TextView(context).apply {
+            text = "0 file dipilih"
+            textSize = 12.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TransferUiUtil.titleColor)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val clearBtn = TextView(context).apply {
+            text = "Reset"
+            textSize = 12f
+            setTextColor(TransferUiUtil.mutedGray)
+            setPadding(
+                TransferUiUtil.dp(context, 10),
+                TransferUiUtil.dp(context, 6),
+                TransferUiUtil.dp(context, 10),
+                TransferUiUtil.dp(context, 6)
+            )
+            visibility = View.GONE
+        }
+        val sendBtn = Button(context).apply {
+            text = "Kirim"
+            textSize = 13f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = TransferUiUtil.roundedBg(TransferUiUtil.accentBlue, 10, context)
+            setPadding(
+                TransferUiUtil.dp(context, 16),
+                TransferUiUtil.dp(context, 6),
+                TransferUiUtil.dp(context, 16),
+                TransferUiUtil.dp(context, 6)
+            )
+            isEnabled = false
+            alpha = 0.5f
+        }
+        bottomBar.addView(summaryTv)
+        bottomBar.addView(clearBtn)
+        bottomBar.addView(sendBtn)
+        root.addView(bottomBar)
+
+        fun updateSummary() {
+            val count = selected.size
+            val totalBytes = selected.values.sumOf { if (it.size > 0L) it.size else 0L }
+            summaryTv.text = if (count == 0) "0 file dipilih" else "$count file · ${formatSizeShort(totalBytes)}"
+            clearBtn.visibility = if (count > 0) View.VISIBLE else View.GONE
+            sendBtn.text = if (count > 0) "Kirim ($count)" else "Kirim"
+            sendBtn.isEnabled = count > 0
+            sendBtn.alpha = if (count > 0) 1f else 0.5f
+        }
+
+        val tabViews = LinkedHashMap<SenderTab, TextView>()
+        val allTabs = mutableListOf(
+            SenderTab.APK,
+            SenderTab.VIDEO,
+            SenderTab.MUSIC,
+            SenderTab.IMAGE,
+            SenderTab.INTERNAL
+        ).apply {
+            if (sdRoot != null) add(SenderTab.SDCARD)
+        }
+
+        fun updateTabStyles() {
+            tabViews.forEach { (tab, tv) ->
+                val active = tab == currentTab
+                tv.setTextColor(if (active) Color.WHITE else TransferUiUtil.titleColor)
+                tv.background = TransferUiUtil.roundedBg(
+                    color = if (active) TransferUiUtil.accentBlue else TransferUiUtil.cardBg,
+                    radiusDp = 16,
+                    context = context,
+                    strokeColor = if (active) TransferUiUtil.accentBlue else TransferUiUtil.dividerColor,
+                    strokeWidthDp = 1
+                )
+            }
+        }
+
+        fun badgeColorFor(entry: SenderEntry): Int {
+            return when {
+                entry.isFolder -> Color.parseColor("#F59E0B")
+                entry.mediaType == "apk" || entry.name.endsWith(".apk", true) -> {
+                    if (entry.isApkFile) Color.parseColor("#EA580C") else Color.parseColor("#16A34A")
+                }
+                entry.mediaType == "video" -> Color.parseColor("#DC2626")
+                entry.mediaType == "music" -> Color.parseColor("#9333EA")
+                entry.mediaType == "image" -> Color.parseColor("#0284C7")
+                else -> Color.parseColor("#475569")
+            }
+        }
+
+        fun badgeLabelFor(entry: SenderEntry): String {
+            return when {
+                entry.isFolder -> "DIR"
+                entry.mediaType == "apk" || entry.name.endsWith(".apk", true) -> "APK"
+                entry.mediaType == "video" -> "VID"
+                entry.mediaType == "music" -> "MP3"
+                entry.mediaType == "image" -> "IMG"
+                else -> {
+                    val ext = entry.name.substringAfterLast('.', "").uppercase()
+                    if (ext.isNotEmpty() && ext.length <= 4) ext else "FILE"
+                }
+            }
+        }
+
+        fun loadApkDrawableAsync(entry: SenderEntry, iconView: ImageView, fallbackView: View) {
+            val cacheKey = if (entry.isApkFile) "file:${entry.apkPath}" else "pkg:${entry.packageName}"
+            val cached = iconCache.get(cacheKey)
+            if (cached != null) {
+                iconView.setImageDrawable(cached)
+                iconView.visibility = View.VISIBLE
+                fallbackView.visibility = View.GONE
+                return
+            }
+            thumbExecutor.execute {
+                if (isClosed.get()) return@execute
+                try {
+                    val pm = context.packageManager
+                    val d: Drawable? = if (entry.isApkFile && entry.apkPath != null) {
+                        val pi = pm.getPackageArchiveInfo(entry.apkPath, 0)
+                        val ai = pi?.applicationInfo
+                        if (ai != null) {
+                            ai.sourceDir = entry.apkPath
+                            ai.publicSourceDir = entry.apkPath
+                            pm.getApplicationIcon(ai)
+                        } else null
+                    } else if (entry.packageName != null) {
+                        pm.getApplicationIcon(entry.packageName)
+                    } else null
+                    if (d != null) {
+                        iconCache.put(cacheKey, d)
+                        mainHandler.post {
+                            if (!isClosed.get() && iconView.tag == entry.key) {
+                                iconView.setImageDrawable(d)
+                                iconView.visibility = View.VISIBLE
+                                fallbackView.visibility = View.GONE
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        fun loadMediaThumbAsync(entry: SenderEntry, thumbView: ImageView, fallbackView: View) {
+            val cached = thumbCache.get(entry.key)
+            if (cached != null) {
+                thumbView.setImageBitmap(cached)
+                thumbView.visibility = View.VISIBLE
+                fallbackView.visibility = View.GONE
+                return
+            }
+            thumbExecutor.execute {
+                if (isClosed.get()) return@execute
+                try {
+                    val bmp: Bitmap? = when (entry.mediaType) {
+                        "video" -> {
+                            @Suppress("DEPRECATION")
+                            MediaStore.Video.Thumbnails.getThumbnail(
+                                context.contentResolver,
+                                entry.mediaId,
+                                MediaStore.Video.Thumbnails.MINI_KIND,
+                                null
+                            )
+                        }
+                        "image" -> {
+                            @Suppress("DEPRECATION")
+                            MediaStore.Images.Thumbnails.getThumbnail(
+                                context.contentResolver,
+                                entry.mediaId,
+                                MediaStore.Images.Thumbnails.MINI_KIND,
+                                null
+                            )
+                        }
+                        "music" -> {
+                            if (entry.albumId > 0L) {
+                                val artUri = ContentUris.withAppendedId(
+                                    Uri.parse("content://media/external/audio/albumart"),
+                                    entry.albumId
+                                )
+                                context.contentResolver.openInputStream(artUri)?.use { input ->
+                                    BitmapFactory.decodeStream(input)
+                                }
+                            } else null
+                        }
+                        else -> null
+                    }
+                    if (bmp != null) {
+                        thumbCache.put(entry.key, bmp)
+                        mainHandler.post {
+                            if (!isClosed.get() && thumbView.tag == entry.key) {
+                                thumbView.setImageBitmap(bmp)
+                                thumbView.visibility = View.VISIBLE
+                                fallbackView.visibility = View.GONE
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        // Grid adapter for APK (4 cols) & Video / Music / Image (3 cols)
+        val gridAdapter = object : BaseAdapter() {
+            override fun getCount(): Int = filteredItems.size
+            override fun getItem(position: Int): SenderEntry = filteredItems[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val entry = filteredItems[position]
+                val checked = selected.containsKey(entry.key)
+
+                if (currentTab == SenderTab.APK) {
+                    val cardFrame = FrameLayout(context).apply {
+                        background = TransferUiUtil.roundedBg(
+                            color = if (checked) Color.parseColor("#F0F7FF") else TransferUiUtil.cardBg,
+                            radiusDp = 11,
+                            context = context,
+                            strokeColor = if (checked) TransferUiUtil.accentBlue else TransferUiUtil.dividerColor,
+                            strokeWidthDp = if (checked) 2 else 1
+                        )
+                    }
+                    val col = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        gravity = Gravity.CENTER_HORIZONTAL
+                        setPadding(
+                            TransferUiUtil.dp(context, 4),
+                            TransferUiUtil.dp(context, 8),
+                            TransferUiUtil.dp(context, 4),
+                            TransferUiUtil.dp(context, 6)
+                        )
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                    }
+                    val iconHolder = FrameLayout(context).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            TransferUiUtil.dp(context, 48),
+                            TransferUiUtil.dp(context, 52)
+                        ).apply { bottomMargin = TransferUiUtil.dp(context, 4) }
+                    }
+                    val fallback = TextView(context).apply {
+                        text = "APK"
+                        textSize = 11f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                        gravity = Gravity.CENTER
+                        background = TransferUiUtil.roundedBg(badgeColorFor(entry), 12, context)
+                        layoutParams = FrameLayout.LayoutParams(
+                            TransferUiUtil.dp(context, 46),
+                            TransferUiUtil.dp(context, 46),
+                            Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                        )
+                    }
+                    val iv = ImageView(context).apply {
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        tag = entry.key
+                        visibility = View.GONE
+                        layoutParams = FrameLayout.LayoutParams(
+                            TransferUiUtil.dp(context, 46),
+                            TransferUiUtil.dp(context, 46),
+                            Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                        )
+                    }
+                    val typeTag = TextView(context).apply {
+                        text = if (entry.isApkFile) "FILE" else "APP"
+                        textSize = 8f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                        background = TransferUiUtil.roundedBg(
+                            Color.parseColor(if (entry.isApkFile) "#EA580C" else "#16A34A"),
+                            6,
+                            context
+                        )
+                        setPadding(
+                            TransferUiUtil.dp(context, 5),
+                            TransferUiUtil.dp(context, 1),
+                            TransferUiUtil.dp(context, 5),
+                            TransferUiUtil.dp(context, 1)
+                        )
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                        )
+                    }
+                    iconHolder.addView(fallback)
+                    iconHolder.addView(iv)
+                    iconHolder.addView(typeTag)
+                    loadApkDrawableAsync(entry, iv, fallback)
+
+                    val nameTv = TextView(context).apply {
+                        text = entry.name
+                        textSize = 10.5f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(TransferUiUtil.titleColor)
+                        gravity = Gravity.CENTER
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                    }
+                    val sizeTv = TextView(context).apply {
+                        text = formatSizeShort(entry.size)
+                        textSize = 9.5f
+                        setTextColor(TransferUiUtil.subtitleColor)
+                        gravity = Gravity.CENTER
+                        maxLines = 1
+                    }
+                    col.addView(iconHolder)
+                    col.addView(nameTv)
+                    col.addView(sizeTv)
+                    cardFrame.addView(col)
+                    cardFrame.addView(makeSquareCheckCorner(context, checked, 18))
+                    return cardFrame
+                } else {
+                    // 3-column media card (Video / Music / Image)
+                    val card = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = TransferUiUtil.roundedBg(
+                            color = if (checked) Color.parseColor("#F0F7FF") else TransferUiUtil.cardBg,
+                            radiusDp = 10,
+                            context = context,
+                            strokeColor = if (checked) TransferUiUtil.accentBlue else TransferUiUtil.dividerColor,
+                            strokeWidthDp = if (checked) 2 else 1
+                        )
+                    }
+                    val thumbHeight = TransferUiUtil.dp(context, 96)
+                    val thumbBox = FrameLayout(context).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            thumbHeight
+                        )
+                    }
+                    val fallback = TextView(context).apply {
+                        text = when (entry.mediaType) {
+                            "video" -> "▶"
+                            "music" -> "♪"
+                            else -> "IMG"
+                        }
+                        textSize = if (entry.mediaType == "image") 14f else 28f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                        gravity = Gravity.CENTER
+                        background = TransferUiUtil.roundedBg(badgeColorFor(entry), 8, context)
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                    val iv = ImageView(context).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        tag = entry.key
+                        visibility = View.GONE
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                    thumbBox.addView(fallback)
+                    thumbBox.addView(iv)
+                    thumbBox.addView(makeSquareCheckCorner(context, checked, 20))
+
+                    val durStr = formatDurationMs(entry.durationMs)
+                    if (durStr.isNotEmpty()) {
+                        val durBadge = TextView(context).apply {
+                            text = durStr
+                            textSize = 9.5f
+                            setTypeface(typeface, Typeface.BOLD)
+                            setTextColor(Color.WHITE)
+                            background = TransferUiUtil.roundedBg(Color.argb(185, 0, 0, 0), 5, context)
+                            setPadding(
+                                TransferUiUtil.dp(context, 5),
+                                TransferUiUtil.dp(context, 2),
+                                TransferUiUtil.dp(context, 5),
+                                TransferUiUtil.dp(context, 2)
+                            )
+                            layoutParams = FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                Gravity.BOTTOM or Gravity.START
+                            ).apply {
+                                bottomMargin = TransferUiUtil.dp(context, 5)
+                                marginStart = TransferUiUtil.dp(context, 5)
+                            }
+                        }
+                        thumbBox.addView(durBadge)
+                    }
+                    loadMediaThumbAsync(entry, iv, fallback)
+
+                    val metaCol = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(
+                            TransferUiUtil.dp(context, 6),
+                            TransferUiUtil.dp(context, 5),
+                            TransferUiUtil.dp(context, 6),
+                            TransferUiUtil.dp(context, 6)
+                        )
+                    }
+                    val nameTv = TextView(context).apply {
+                        text = entry.name
+                        textSize = 10.5f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(TransferUiUtil.titleColor)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.MIDDLE
+                    }
+                    val sizeTv = TextView(context).apply {
+                        text = formatSizeShort(entry.size)
+                        textSize = 9.5f
+                        setTextColor(TransferUiUtil.subtitleColor)
+                        maxLines = 1
+                    }
+                    metaCol.addView(nameTv)
+                    metaCol.addView(sizeTv)
+                    card.addView(thumbBox)
+                    card.addView(metaCol)
+                    return card
+                }
+            }
+        }
+        gridView.adapter = gridAdapter
+
+        // List adapter for Internal & SD Card folder browsing
+        val listAdapter = object : BaseAdapter() {
+            override fun getCount(): Int = filteredItems.size
+            override fun getItem(position: Int): SenderEntry = filteredItems[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val entry = filteredItems[position]
+                val checked = selected.containsKey(entry.key)
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = TransferUiUtil.roundedBg(
+                        color = if (checked) Color.parseColor("#F0F7FF") else TransferUiUtil.cardBg,
+                        radiusDp = 10,
+                        context = context,
+                        strokeColor = if (checked) TransferUiUtil.accentBlue else TransferUiUtil.dividerColor,
+                        strokeWidthDp = 1
+                    )
+                    setPadding(
+                        TransferUiUtil.dp(context, 10),
+                        TransferUiUtil.dp(context, 8),
+                        TransferUiUtil.dp(context, 10),
+                        TransferUiUtil.dp(context, 8)
+                    )
+                }
+                val iconFrame = FrameLayout(context).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        TransferUiUtil.dp(context, 40),
+                        TransferUiUtil.dp(context, 40)
+                    ).apply { marginEnd = TransferUiUtil.dp(context, 10) }
+                }
+                val fallback = TextView(context).apply {
+                    text = badgeLabelFor(entry)
+                    textSize = 10f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                    background = TransferUiUtil.roundedBg(badgeColorFor(entry), 8, context)
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                }
+                val iv = ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    tag = entry.key
+                    visibility = View.GONE
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                }
+                iconFrame.addView(fallback)
+                iconFrame.addView(iv)
+                row.addView(iconFrame)
+
+                if (entry.isApkFile && entry.apkPath != null) {
+                    loadApkDrawableAsync(entry, iv, fallback)
+                }
+
+                val infoCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val nameTv = TextView(context).apply {
+                    text = entry.name
+                    textSize = 13f
+                    setTypeface(typeface, if (entry.isFolder) Typeface.BOLD else Typeface.NORMAL)
+                    setTextColor(TransferUiUtil.titleColor)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                }
+                val subTv = TextView(context).apply {
+                    text = entry.subtitle
+                    textSize = 11f
+                    setTextColor(TransferUiUtil.subtitleColor)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                infoCol.addView(nameTv)
+                infoCol.addView(subTv)
+                row.addView(infoCol)
+
+                if (!entry.isFolder) {
+                    val badge = TransferUiUtil.makeCheckBadge(context, checked, 22).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            TransferUiUtil.dp(context, 22),
+                            TransferUiUtil.dp(context, 22)
+                        ).apply { marginStart = TransferUiUtil.dp(context, 8) }
+                    }
+                    row.addView(badge)
+                } else {
+                    val arrow = TextView(context).apply {
+                        text = "›"
+                        textSize = 20f
+                        setTextColor(TransferUiUtil.mutedGray)
+                        setPadding(TransferUiUtil.dp(context, 8), 0, TransferUiUtil.dp(context, 4), 0)
+                    }
+                    row.addView(arrow)
+                }
+                return row
+            }
+        }
+        listView.adapter = listAdapter
+
+        fun isGridTab(tab: SenderTab): Boolean {
+            return tab == SenderTab.APK || tab == SenderTab.VIDEO || tab == SenderTab.MUSIC || tab == SenderTab.IMAGE
+        }
+
+        fun applyFilter() {
+            val q = searchQuery.trim().lowercase()
+            filteredItems = if (q.isEmpty()) {
+                currentItems
+            } else {
+                currentItems.filter {
+                    it.name.lowercase().contains(q) || it.subtitle.lowercase().contains(q)
+                }
+            }
+            loadingPb.visibility = View.GONE
+            if (isGridTab(currentTab)) {
+                gridView.numColumns = if (currentTab == SenderTab.APK) 4 else 3
+                gridView.visibility = View.VISIBLE
+                listView.visibility = View.GONE
+                gridAdapter.notifyDataSetChanged()
+            } else {
+                gridView.visibility = View.GONE
+                listView.visibility = View.VISIBLE
+                listAdapter.notifyDataSetChanged()
+            }
+
+            if (filteredItems.isEmpty()) {
+                emptyTv.visibility = View.VISIBLE
+                emptyTv.text = when {
+                    q.isNotEmpty() -> "Tidak ada hasil untuk \"$searchQuery\"."
+                    currentTab == SenderTab.INTERNAL || currentTab == SenderTab.SDCARD ->
+                        "Folder kosong atau akses dibatasi Android.\nGunakan tombol File Sistem di kanan atas bila perlu."
+                    currentTab == SenderTab.APK && apkFilter == ApkFilter.FILE ->
+                        "Tidak ada file .apk mentah ditemukan di folder."
+                    else -> "Tidak ada file ditemukan di kategori ini."
+                }
+            } else {
+                emptyTv.visibility = View.GONE
+            }
+        }
+
+        fun scanRawApkFiles(): List<SenderEntry> {
+            val seenPaths = HashSet<String>()
+            val out = mutableListOf<SenderEntry>()
+
+            fun addApkFile(f: File) {
+                if (!f.exists() || !f.isFile || !f.canRead()) return
+                if (!f.name.endsWith(".apk", ignoreCase = true)) return
+                val abs = f.absolutePath
+                if (!seenPaths.add(abs)) return
+                val folderName = f.parentFile?.name ?: "Storage"
+                out.add(
+                    SenderEntry(
+                        key = "apkfile:$abs",
+                        name = f.name,
+                        subtitle = "$folderName · ${formatSizeShort(f.length())}",
+                        size = f.length(),
+                        uri = Uri.fromFile(f),
+                        file = f,
+                        apkPath = abs,
+                        isApkFile = true,
+                        mediaType = "apk",
+                        exportName = f.name
+                    )
+                )
+            }
+
+            fun walkShallow(dir: File?, maxDepth: Int, depth: Int = 0) {
+                if (dir == null || !dir.exists() || !dir.isDirectory || depth > maxDepth) return
+                val list = try { dir.listFiles() } catch (_: Exception) { null } ?: return
+                for (f in list) {
+                    if (f.name.startsWith(".")) continue
+                    if (f.isFile) {
+                        addApkFile(f)
+                    } else if (f.isDirectory && f.name != "Android" && depth < maxDepth) {
+                        walkShallow(f, maxDepth, depth + 1)
+                    }
+                }
+            }
+
+            try {
+                val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                walkShallow(dl, 2)
+                walkShallow(internalRoot, 1)
+                if (sdRoot != null) walkShallow(sdRoot, 2)
+            } catch (_: Exception) {
+            }
+
+            return out.sortedBy { it.name.lowercase() }
+        }
+
+        fun loadApks(): List<SenderEntry> {
+            val result = mutableListOf<SenderEntry>()
+            if (apkFilter == ApkFilter.ALL || apkFilter == ApkFilter.INSTALLED) {
+                val pm = context.packageManager
+                val apps = pm.getInstalledApplications(0)
+                val installed = mutableListOf<SenderEntry>()
+                for (app in apps) {
+                    val isSystem = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                    if (!showSystemApps && isSystem) continue
+                    val apkPath = app.sourceDir ?: continue
+                    val apkFile = File(apkPath)
+                    if (!apkFile.exists() || !apkFile.canRead()) continue
+                    val label = try {
+                        pm.getApplicationLabel(app).toString()
+                    } catch (_: Exception) {
+                        app.packageName
+                    }
+                    val ver = try {
+                        pm.getPackageInfo(app.packageName, 0).versionName ?: ""
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    val safeLabel = sanitizeFileName(label).ifBlank { app.packageName }
+                    val exportName = if (ver.isNotBlank()) "${safeLabel}_v${sanitizeFileName(ver)}.apk" else "$safeLabel.apk"
+                    val size = apkFile.length()
+                    installed.add(
+                        SenderEntry(
+                            key = "apk:${app.packageName}",
+                            name = label,
+                            subtitle = if (ver.isNotBlank()) "v$ver · ${formatSizeShort(size)}" else formatSizeShort(size),
+                            size = size,
+                            uri = Uri.fromFile(apkFile),
+                            file = apkFile,
+                            packageName = app.packageName,
+                            isApkFile = false,
+                            mediaType = "apk",
+                            exportName = exportName
+                        )
+                    )
+                }
+                result.addAll(installed.sortedBy { it.name.lowercase() })
+            }
+            if (apkFilter == ApkFilter.ALL || apkFilter == ApkFilter.FILE) {
+                result.addAll(scanRawApkFiles())
+            }
+            return result
+        }
+
+        fun loadMedia(tab: SenderTab): List<SenderEntry> {
+            val cr = context.contentResolver
+            val result = mutableListOf<SenderEntry>()
+            try {
+                when (tab) {
+                    SenderTab.VIDEO -> {
+                        val uri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                        val proj = arrayOf(
+                            MediaStore.Video.Media._ID,
+                            MediaStore.Video.Media.DISPLAY_NAME,
+                            MediaStore.Video.Media.SIZE,
+                            MediaStore.Video.Media.DURATION
+                        )
+                        cr.query(uri, proj, null, null, "${MediaStore.Video.Media.DATE_MODIFIED} DESC")?.use { c ->
+                            while (c.moveToNext()) {
+                                val id = c.getLong(0)
+                                val name = c.getString(1) ?: "video_$id.mp4"
+                                val size = c.getLong(2)
+                                val dur = c.getLong(3)
+                                result.add(
+                                    SenderEntry(
+                                        key = "vid:$id",
+                                        name = name,
+                                        subtitle = formatSizeShort(size),
+                                        size = size,
+                                        uri = ContentUris.withAppendedId(uri, id),
+                                        file = null,
+                                        mediaId = id,
+                                        durationMs = dur,
+                                        mediaType = "video",
+                                        exportName = name
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    SenderTab.MUSIC -> {
+                        val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                        val proj = arrayOf(
+                            MediaStore.Audio.Media._ID,
+                            MediaStore.Audio.Media.DISPLAY_NAME,
+                            MediaStore.Audio.Media.SIZE,
+                            MediaStore.Audio.Media.DURATION,
+                            MediaStore.Audio.Media.ALBUM_ID
+                        )
+                        cr.query(uri, proj, null, null, "${MediaStore.Audio.Media.DISPLAY_NAME} ASC")?.use { c ->
+                            while (c.moveToNext()) {
+                                val id = c.getLong(0)
+                                val name = c.getString(1) ?: "audio_$id.mp3"
+                                val size = c.getLong(2)
+                                val dur = c.getLong(3)
+                                val albumId = c.getLong(4)
+                                result.add(
+                                    SenderEntry(
+                                        key = "aud:$id",
+                                        name = name,
+                                        subtitle = formatSizeShort(size),
+                                        size = size,
+                                        uri = ContentUris.withAppendedId(uri, id),
+                                        file = null,
+                                        mediaId = id,
+                                        albumId = albumId,
+                                        durationMs = dur,
+                                        mediaType = "music",
+                                        exportName = name
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    SenderTab.IMAGE -> {
+                        val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                        val proj = arrayOf(
+                            MediaStore.Images.Media._ID,
+                            MediaStore.Images.Media.DISPLAY_NAME,
+                            MediaStore.Images.Media.SIZE
+                        )
+                        cr.query(uri, proj, null, null, "${MediaStore.Images.Media.DATE_MODIFIED} DESC")?.use { c ->
+                            var count = 0
+                            while (c.moveToNext() && count < 400) {
+                                val id = c.getLong(0)
+                                val name = c.getString(1) ?: "image_$id.jpg"
+                                val size = c.getLong(2)
+                                result.add(
+                                    SenderEntry(
+                                        key = "img:$id",
+                                        name = name,
+                                        subtitle = formatSizeShort(size),
+                                        size = size,
+                                        uri = ContentUris.withAppendedId(uri, id),
+                                        file = null,
+                                        mediaId = id,
+                                        mediaType = "image",
+                                        exportName = name
+                                    )
+                                )
+                                count++
+                            }
+                        }
+                    }
+                    else -> Unit
+                }
+            } catch (_: Exception) {
+            }
+            return result
+        }
+
+        fun loadFolder(dir: File): List<SenderEntry> {
+            val files = try { dir.listFiles()?.toList().orEmpty() } catch (_: Exception) { emptyList() }
+            val sorted = files
+                .filter { !it.name.startsWith(".") }
+                .sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+            return sorted.map { f ->
+                if (f.isDirectory) {
+                    val count = try { f.list()?.size ?: 0 } catch (_: Exception) { 0 }
+                    SenderEntry(
+                        key = "dir:${f.absolutePath}",
+                        name = f.name,
+                        subtitle = "$count item",
+                        size = 0L,
+                        uri = null,
+                        file = f,
+                        isFolder = true
+                    )
+                } else {
+                    val lower = f.name.lowercase()
+                    val isApk = lower.endsWith(".apk")
+                    val mType = when {
+                        isApk -> "apk"
+                        lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".avi") || lower.endsWith(".webm") -> "video"
+                        lower.endsWith(".mp3") || lower.endsWith(".m4a") || lower.endsWith(".flac") || lower.endsWith(".wav") || lower.endsWith(".ogg") -> "music"
+                        lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp") || lower.endsWith(".gif") -> "image"
+                        else -> "other"
+                    }
+                    SenderEntry(
+                        key = "file:${f.absolutePath}",
+                        name = f.name,
+                        subtitle = formatSizeShort(f.length()),
+                        size = f.length(),
+                        uri = Uri.fromFile(f),
+                        file = f,
+                        apkPath = if (isApk) f.absolutePath else null,
+                        isApkFile = isApk,
+                        mediaType = mType,
+                        exportName = f.name
+                    )
+                }
+            }
+        }
+
+        lateinit var loadCurrentTab: () -> Unit
+
+        fun updateSubBar() {
+            subBar.removeAllViews()
+            when (currentTab) {
+                SenderTab.APK -> {
+                    subBar.visibility = View.VISIBLE
+                    val pillRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    ApkFilter.values().forEach { f ->
+                        val active = f == apkFilter
+                        val pill = TextView(context).apply {
+                            text = f.label
+                            textSize = 11f
+                            setTypeface(typeface, Typeface.BOLD)
+                            setTextColor(if (active) TransferUiUtil.accentBlue else TransferUiUtil.subtitleColor)
+                            background = TransferUiUtil.roundedBg(
+                                color = if (active) TransferUiUtil.badgeBg else TransferUiUtil.cardBg,
+                                radiusDp = 12,
+                                context = context,
+                                strokeColor = if (active) TransferUiUtil.accentBlue else TransferUiUtil.dividerColor,
+                                strokeWidthDp = 1
+                            )
+                            setPadding(
+                                TransferUiUtil.dp(context, 9),
+                                TransferUiUtil.dp(context, 4),
+                                TransferUiUtil.dp(context, 9),
+                                TransferUiUtil.dp(context, 4)
+                            )
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply { marginEnd = TransferUiUtil.dp(context, 5) }
+                            setOnClickListener {
+                                if (apkFilter != f) {
+                                    apkFilter = f
+                                    loadCurrentTab()
+                                }
+                            }
+                        }
+                        pillRow.addView(pill)
+                    }
+                    subBar.addView(pillRow)
+                    if (apkFilter != ApkFilter.FILE) {
+                        val sysBtn = TextView(context).apply {
+                            text = if (showSystemApps) "Tutup Sistem" else "+ Sistem"
+                            textSize = 11f
+                            setTypeface(typeface, Typeface.BOLD)
+                            setTextColor(TransferUiUtil.accentBlue)
+                            background = TransferUiUtil.roundedBg(TransferUiUtil.badgeBg, 12, context)
+                            setPadding(
+                                TransferUiUtil.dp(context, 9),
+                                TransferUiUtil.dp(context, 4),
+                                TransferUiUtil.dp(context, 9),
+                                TransferUiUtil.dp(context, 4)
+                            )
+                            setOnClickListener {
+                                showSystemApps = !showSystemApps
+                                loadCurrentTab()
+                            }
+                        }
+                        subBar.addView(sysBtn)
+                    }
+                }
+                SenderTab.INTERNAL, SenderTab.SDCARD -> {
+                    val baseRoot = if (currentTab == SenderTab.SDCARD && sdRoot != null) sdRoot else internalRoot
+                    val rel = currentDir.absolutePath.removePrefix(baseRoot.absolutePath).ifEmpty { "/" }
+                    subBar.visibility = View.VISIBLE
+                    val pathTv = TextView(context).apply {
+                        text = if (currentTab == SenderTab.SDCARD) "SD: $rel" else "Internal: $rel"
+                        textSize = 12f
+                        setTextColor(TransferUiUtil.subtitleColor)
+                        ellipsize = TextUtils.TruncateAt.START
+                        maxLines = 1
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val atRoot = currentDir.absolutePath == baseRoot.absolutePath
+                    val actionTv = TextView(context).apply {
+                        text = if (atRoot) "Pilih Semua" else "‹ Kembali"
+                        textSize = 11.5f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(TransferUiUtil.accentBlue)
+                        background = TransferUiUtil.roundedBg(TransferUiUtil.badgeBg, 12, context)
+                        setPadding(
+                            TransferUiUtil.dp(context, 10),
+                            TransferUiUtil.dp(context, 5),
+                            TransferUiUtil.dp(context, 10),
+                            TransferUiUtil.dp(context, 5)
+                        )
+                        setOnClickListener {
+                            if (atRoot) {
+                                filteredItems.filter { !it.isFolder && it.uri != null }.forEach { entry ->
+                                    selected[entry.key] = SharedDoc(0, entry.exportName, entry.size, entry.uri!!)
+                                }
+                                listAdapter.notifyDataSetChanged()
+                                updateSummary()
+                            } else {
+                                val parent = currentDir.parentFile
+                                currentDir = if (parent != null && parent.absolutePath.startsWith(baseRoot.absolutePath)) parent else baseRoot
+                                loadCurrentTab()
+                            }
+                        }
+                    }
+                    subBar.addView(pathTv)
+                    subBar.addView(actionTv)
+                }
+                else -> {
+                    subBar.visibility = View.GONE
+                }
+            }
+        }
+
+        loadCurrentTab = {
+            updateTabStyles()
+            updateSubBar()
+            loadingPb.visibility = View.VISIBLE
+            emptyTv.visibility = View.GONE
+            val tabSnapshot = currentTab
+            val dirSnapshot = currentDir
+            loadExecutor.execute {
+                val items = when (tabSnapshot) {
+                    SenderTab.APK -> loadApks()
+                    SenderTab.VIDEO, SenderTab.MUSIC, SenderTab.IMAGE -> loadMedia(tabSnapshot)
+                    SenderTab.INTERNAL, SenderTab.SDCARD -> loadFolder(dirSnapshot)
+                }
+                mainHandler.post {
+                    if (isClosed.get() || tabSnapshot != currentTab) return@post
+                    currentItems = items
+                    applyFilter()
+                }
+            }
+        }
+
+        allTabs.forEach { tab ->
+            val chip = TextView(context).apply {
+                text = tab.label
+                textSize = 12.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(
+                    TransferUiUtil.dp(context, 13),
+                    TransferUiUtil.dp(context, 7),
+                    TransferUiUtil.dp(context, 13),
+                    TransferUiUtil.dp(context, 7)
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = TransferUiUtil.dp(context, 6) }
+                setOnClickListener {
+                    if (currentTab != tab) {
+                        currentTab = tab
+                        if (tab == SenderTab.INTERNAL) currentDir = internalRoot
+                        if (tab == SenderTab.SDCARD && sdRoot != null) currentDir = sdRoot
+                        loadCurrentTab()
+                    }
+                }
+            }
+            tabViews[tab] = chip
+            tabContainer.addView(chip)
+        }
+
+        searchBox.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                searchQuery = s?.toString().orEmpty()
+                applyFilter()
+            }
+            override fun afterTextChanged(s: Editable?) = Unit
+        })
+
+        fun handleItemClick(position: Int) {
+            val entry = filteredItems.getOrNull(position) ?: return
+            if (entry.isFolder && entry.file != null) {
+                currentDir = entry.file
+                loadCurrentTab()
+            } else if (entry.uri != null) {
+                if (selected.containsKey(entry.key)) {
+                    selected.remove(entry.key)
+                } else {
+                    selected[entry.key] = SharedDoc(
+                        id = selected.size + 1,
+                        name = entry.exportName,
+                        size = entry.size,
+                        uri = entry.uri
+                    )
+                }
+                if (isGridTab(currentTab)) gridAdapter.notifyDataSetChanged() else listAdapter.notifyDataSetChanged()
+                updateSummary()
+            }
+        }
+
+        gridView.setOnItemClickListener { _, _, position, _ -> handleItemClick(position) }
+        listView.setOnItemClickListener { _, _, position, _ -> handleItemClick(position) }
+
+        clearBtn.setOnClickListener {
+            selected.clear()
+            gridAdapter.notifyDataSetChanged()
+            listAdapter.notifyDataSetChanged()
+            updateSummary()
+        }
+
+        val dialog = AlertDialog.Builder(context)
+            .setView(root)
+            .setNegativeButton("Tutup", null)
+            .create()
+
+        sysPickerBtn.setOnClickListener {
+            dialog.dismiss()
+            onPickOtherFiles()
+        }
+
+        sendBtn.setOnClickListener {
+            if (selected.isEmpty()) return@setOnClickListener
+            val docs = selected.values.mapIndexed { idx, d ->
+                SharedDoc(id = idx + 1, name = d.name, size = d.size, uri = d.uri)
+            }
+            dialog.dismiss()
+            startServerDialog(context, comicRoot = null, docs = docs)
+        }
+
+        dialog.setOnDismissListener {
+            isClosed.set(true)
+            loadExecutor.shutdownNow()
+            thumbExecutor.shutdownNow()
+        }
+
+        dialog.showWithVisibleButtons()
+        updateSummary()
+        loadCurrentTab()
     }
 }
