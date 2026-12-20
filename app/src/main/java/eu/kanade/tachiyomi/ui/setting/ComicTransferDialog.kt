@@ -4216,8 +4216,8 @@ object ComicTransferDialog {
                     } catch (_: Exception) {
                         ""
                     }
-                    val safeLabel = sanitizeFileName(label).ifBlank { app.packageName }
-                    val exportName = if (ver.isNotBlank()) "${safeLabel}_v${sanitizeFileName(ver)}.apk" else "$safeLabel.apk"
+                    val safeLabel = TransferUiUtil.sanitizeFileName(label).ifBlank { app.packageName }
+                    val exportName = if (ver.isNotBlank()) "${safeLabel}_v${TransferUiUtil.sanitizeFileName(ver)}.apk" else "$safeLabel.apk"
                     val size = apkFile.length()
                     installed.add(
                         SenderEntry(
