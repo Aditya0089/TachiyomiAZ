@@ -25,6 +25,24 @@ open class SourceGridHolder(private val view: View, private val adapter: Flexibl
     SourceHolder<SourceCompactGridItemBinding>(view, adapter) {
     override val binding = SourceCompactGridItemBinding.bind(view)
     private val preferences: PreferencesHelper = Injekt.get()
+    private var cachedRadiusDp: Int = -1
+
+    init {
+        binding.card.clipToOutline = true
+        applyCornerRadius()
+    }
+
+    private fun applyCornerRadius() {
+        val radiusDp = preferences.eh_library_corner_radius().get()
+        if (radiusDp != cachedRadiusDp) {
+            cachedRadiusDp = radiusDp
+            binding.card.radius = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP,
+                radiusDp.toFloat(),
+                view.context.resources.displayMetrics
+            )
+        }
+    }
 
     /**
      * Method called from [CatalogueAdapter.onBindViewHolder]. It updates the data for this
@@ -43,23 +61,18 @@ open class SourceGridHolder(private val view: View, private val adapter: Flexibl
     }
 
     override fun setImage(manga: Manga) {
-        // Setting this via XML doesn't work
-        binding.card.clipToOutline = true
-        binding.card.radius =
-            TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP,
-                preferences.eh_library_corner_radius().get().toFloat(),
-                view.context.resources.displayMetrics
-            )
+        applyCornerRadius()
 
-        GlideApp.with(view.context).clear(binding.thumbnail)
         if (!manga.thumbnail_url.isNullOrEmpty()) {
             GlideApp.with(view.context)
                 .load(manga.toMangaThumbnail())
                 .diskCacheStrategy(DiskCacheStrategy.DATA)
                 .centerCrop()
+                .dontAnimate()
                 .placeholder(android.R.color.transparent)
                 .into(StateImageViewTarget(binding.thumbnail, binding.progress))
+        } else {
+            GlideApp.with(view.context).clear(binding.thumbnail)
         }
     }
-}
+    }
