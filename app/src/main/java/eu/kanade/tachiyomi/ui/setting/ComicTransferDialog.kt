@@ -2664,75 +2664,138 @@ object ComicTransferDialog {
         allSources: List<TransferSource>,
         downloadsUriString: String
     ) {
-        val rows = mutableListOf<ChapterRow>()
         val grouped = allChapters.groupBy { it.manga }
-        for ((title, list) in grouped) {
-            rows.add(ChapterRow.Header(title))
-            for (ch in list) rows.add(ChapterRow.Item(ch))
-        }
+        val expandedMap = grouped.keys.associateWith { true }.toMutableMap()
         val checkedChapters = allChapters.toMutableSet()
+        val rows = mutableListOf<ChapterRow>()
 
-        val rootLayout = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(TransferUiUtil.surfaceBg)
-            setPadding(
-                TransferUiUtil.dp(context, 14),
-                TransferUiUtil.dp(context, 14),
-                TransferUiUtil.dp(context, 14),
-                TransferUiUtil.dp(context, 12)
-            )
+        fun rebuildRows() {
+            rows.clear()
+            for ((title, list) in grouped) {
+                rows.add(ChapterRow.Header(title))
+                if (expandedMap[title] == true) {
+                    for (ch in list) rows.add(ChapterRow.Item(ch))
+                }
+            }
         }
+        rebuildRows()
 
-        val header = TextView(context).apply {
-            text = "Pilih Chapter (${allChapters.size})"
-            textSize = 18f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(TransferUiUtil.titleColor)
-        }
-        rootLayout.addView(header)
+        val rootLayout = TransferUiUtil.makeDialogShell(context, padH = 18, padTop = 20, padBot = 16)
 
-        val quickRow = LinearLayout(context).apply {
+        // Header with soft-blue book badge + live count/size summary
+        val topHeader = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val selectAllBtn = TransferUiUtil.makeActionButton(context, "Pilih Semua", TransferUiUtil.badgeBg, TransferUiUtil.accentBlue)
-        val clearBtn = TransferUiUtil.makeActionButton(context, "Kosongkan", Color.parseColor("#ECEFF1"), TransferUiUtil.mutedGray)
-        val countText = TextView(context).apply {
+        val bookIcon = TextView(context).apply {
+            text = "BK"
             textSize = 12f
+            gravity = Gravity.CENTER
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(TransferUiUtil.subtitleColor)
-            gravity = Gravity.END
+            setTextColor(Color.parseColor("#1D4ED8"))
+            background = TransferUiUtil.roundedBg(Color.parseColor("#DBEAFE"), 11, context, Color.parseColor("#BFDBFE"), 1)
         }
-        quickRow.addView(selectAllBtn)
-        quickRow.addView(
-            clearBtn,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = TransferUiUtil.dp(context, 6)
-            }
-        )
-        quickRow.addView(countText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val titleCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(TransferUiUtil.dp(context, 10), 0, 0, 0)
+        }
+        val headerTitle = TextView(context).apply {
+            text = "Pilih Chapter (${checkedChapters.size})"
+            textSize = 17f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0F172A"))
+        }
+        val headerSub = TextView(context).apply {
+            textSize = 11.8f
+            setTextColor(Color.parseColor("#64748B"))
+        }
+        titleCol.addView(headerTitle)
+        titleCol.addView(headerSub)
+        topHeader.addView(bookIcon, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 36), TransferUiUtil.dp(context, 36)))
+        topHeader.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        rootLayout.addView(topHeader)
+
+        // Clean equal-width Pilih semua & Hapus semua buttons
+        val quickRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val selectAllBtn = TextView(context).apply {
+            text = "Pilih semua"
+            textSize = 12.5f
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#1D4ED8"))
+            background = TransferUiUtil.roundedBg(Color.parseColor("#EFF6FF"), 10, context, Color.parseColor("#BFDBFE"), 1)
+            setPadding(0, TransferUiUtil.dp(context, 9), 0, TransferUiUtil.dp(context, 9))
+        }
+        val clearBtn = TextView(context).apply {
+            text = "Hapus semua"
+            textSize = 12.5f
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#475569"))
+            background = TransferUiUtil.roundedBg(Color.WHITE, 10, context, Color.parseColor("#CBD5E1"), 1)
+            setPadding(0, TransferUiUtil.dp(context, 9), 0, TransferUiUtil.dp(context, 9))
+        }
+        quickRow.addView(selectAllBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            rightMargin = TransferUiUtil.dp(context, 5)
+        })
+        quickRow.addView(clearBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            leftMargin = TransferUiUtil.dp(context, 5)
+        })
         rootLayout.addView(
             quickRow,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = TransferUiUtil.dp(context, 8)
-                bottomMargin = TransferUiUtil.dp(context, 8)
+                topMargin = TransferUiUtil.dp(context, 12)
+                bottomMargin = TransferUiUtil.dp(context, 10)
             }
         )
 
-        val downloadBtn = TransferUiUtil.makeActionButton(context, "Unduh", TransferUiUtil.accentBlue)
-        val backBtn = TransferUiUtil.makeActionButton(context, "Kembali", TransferUiUtil.mutedGray)
+        val backBtn = TextView(context).apply {
+            text = "Kembali"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#475569"))
+            background = TransferUiUtil.roundedBg(Color.parseColor("#F1F5F9"), 11, context)
+            setPadding(TransferUiUtil.dp(context, 16), TransferUiUtil.dp(context, 11), TransferUiUtil.dp(context, 16), TransferUiUtil.dp(context, 11))
+        }
+        val downloadBtn = TextView(context).apply {
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = TransferUiUtil.roundedBg(Color.parseColor("#1B68C8"), 11, context)
+            setPadding(TransferUiUtil.dp(context, 16), TransferUiUtil.dp(context, 11), TransferUiUtil.dp(context, 16), TransferUiUtil.dp(context, 11))
+        }
 
         val updateSummary = {
             val totalSize = checkedChapters.sumOf { it.totalBytes }
-            countText.text = "${checkedChapters.size} ch • ${TransferUiUtil.formatSize(totalSize)}"
-            downloadBtn.text = "Unduh (${checkedChapters.size})"
+            val sizeStr = TransferUiUtil.formatSize(totalSize)
+            headerTitle.text = "Pilih Chapter (${checkedChapters.size})"
+            headerSub.text = "${grouped.size} komik · $sizeStr terpilih"
+            if (checkedChapters.isNotEmpty()) {
+                downloadBtn.text = "Unduh ${checkedChapters.size} ch · $sizeStr"
+                downloadBtn.alpha = 1f
+            } else {
+                downloadBtn.text = "Pilih chapter"
+                downloadBtn.alpha = 0.45f
+            }
         }
         updateSummary()
 
         val listView = ListView(context).apply {
-            divider = null
-            dividerHeight = TransferUiUtil.dp(context, 6)
+            divider = ColorDrawable(Color.parseColor("#F1F5F9"))
+            dividerHeight = TransferUiUtil.dp(context, 1)
         }
+
+        var dragActive = false
+        var dragTargetChecked = true
+        var dragLastPos = -1
+        var dragStartX = 0f
+        var dragStartY = 0f
+        var pendingPos = -1
+        val dragHandler = Handler(Looper.getMainLooper())
 
         val adapter = object : BaseAdapter() {
             override fun getCount(): Int = rows.size
@@ -2742,111 +2805,246 @@ object ComicTransferDialog {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 return when (val row = rows[position]) {
                     is ChapterRow.Header -> {
-                        TextView(context).apply {
-                            text = row.mangaTitle
-                            textSize = 13f
-                            setTypeface(typeface, Typeface.BOLD)
-                            setTextColor(TransferUiUtil.accentBlue)
+                        val title = row.mangaTitle
+                        val groupItems = grouped[title].orEmpty()
+                        val selCount = groupItems.count { it in checkedChapters }
+                        val selBytes = groupItems.filter { it in checkedChapters }.sumOf { it.totalBytes }
+                        val isExpanded = expandedMap[title] == true
+                        val isAll = selCount == groupItems.size && groupItems.isNotEmpty()
+                        val isPartial = !isAll && selCount > 0
+
+                        val hdrCard = LinearLayout(context).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            background = TransferUiUtil.roundedBg(
+                                Color.parseColor("#EFF6FF"),
+                                12,
+                                context,
+                                Color.parseColor("#DBEAFE"),
+                                1
+                            )
                             setPadding(
-                                TransferUiUtil.dp(context, 4),
+                                TransferUiUtil.dp(context, 12),
                                 TransferUiUtil.dp(context, 10),
-                                TransferUiUtil.dp(context, 4),
-                                TransferUiUtil.dp(context, 2)
+                                TransferUiUtil.dp(context, 12),
+                                TransferUiUtil.dp(context, 10)
                             )
                         }
+                        val accentBar = View(context).apply {
+                            val colorHex = when {
+                                isAll -> "#2563EB"
+                                isPartial -> "#60A5FA"
+                                else -> "#CBD5E1"
+                            }
+                            background = TransferUiUtil.roundedBg(Color.parseColor(colorHex), 99, context)
+                        }
+                        hdrCard.addView(accentBar, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 4), TransferUiUtil.dp(context, 28)))
+
+                        val info = LinearLayout(context).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(TransferUiUtil.dp(context, 10), 0, TransferUiUtil.dp(context, 8), 0)
+                        }
+                        info.addView(
+                            TextView(context).apply {
+                                text = title
+                                textSize = 12.8f
+                                setTypeface(typeface, Typeface.BOLD)
+                                setTextColor(Color.parseColor("#1E3A8A"))
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                            }
+                        )
+                        info.addView(
+                            TextView(context).apply {
+                                text = "$selCount dari ${groupItems.size} chapter · ${TransferUiUtil.formatSize(selBytes)}"
+                                textSize = 11f
+                                setTextColor(Color.parseColor("#64748B"))
+                            }
+                        )
+                        hdrCard.addView(info, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                        val chevPill = TextView(context).apply {
+                            text = if (isExpanded) "⌄" else "›"
+                            textSize = 14f
+                            gravity = Gravity.CENTER
+                            setTypeface(typeface, Typeface.BOLD)
+                            setTextColor(Color.parseColor(if (isExpanded) "#1D4ED8" else "#475569"))
+                            background = TransferUiUtil.roundedBg(
+                                Color.parseColor(if (isExpanded) "#DBEAFE" else "#E2E8F0"),
+                                99,
+                                context
+                            )
+                        }
+                        hdrCard.addView(chevPill, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 26), TransferUiUtil.dp(context, 26)))
+
+                        val wrapper = LinearLayout(context).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(0, TransferUiUtil.dp(context, if (position == 0) 2 else 10), 0, TransferUiUtil.dp(context, 4))
+                            addView(hdrCard)
+                        }
+                        wrapper.setOnClickListener {
+                            expandedMap[title] = !isExpanded
+                            rebuildRows()
+                            notifyDataSetChanged()
+                        }
+                        wrapper
                     }
                     is ChapterRow.Item -> {
                         val ch = row.chapter
                         val isChecked = ch in checkedChapters
-                        val card = LinearLayout(context).apply {
+                        val rowLayout = LinearLayout(context).apply {
                             orientation = LinearLayout.HORIZONTAL
                             gravity = Gravity.CENTER_VERTICAL
-                            background = TransferUiUtil.roundedBg(
-                                TransferUiUtil.cardBg,
-                                8,
-                                context,
-                                if (isChecked) TransferUiUtil.accentBlue else TransferUiUtil.dividerColor,
-                                if (isChecked) 2 else 1
-                            )
+                            setBackgroundColor(if (isChecked) Color.parseColor("#F8FBFF") else Color.TRANSPARENT)
                             setPadding(
-                                TransferUiUtil.dp(context, 12),
-                                TransferUiUtil.dp(context, 9),
                                 TransferUiUtil.dp(context, 10),
-                                TransferUiUtil.dp(context, 9)
+                                TransferUiUtil.dp(context, 11),
+                                TransferUiUtil.dp(context, 10),
+                                TransferUiUtil.dp(context, 11)
                             )
                         }
                         val textCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-                        val nameView = TextView(context).apply {
-                            text = ch.name
-                            textSize = 13f
-                            setTextColor(TransferUiUtil.titleColor)
-                            maxLines = 2
-                            ellipsize = TextUtils.TruncateAt.END
-                        }
-                        val sizeView = TextView(context).apply {
-                            text = "${ch.files.size} file • ${TransferUiUtil.formatSize(ch.totalBytes)}"
-                            textSize = 11f
-                            setTextColor(TransferUiUtil.subtitleColor)
-                        }
-                        textCol.addView(nameView)
-                        textCol.addView(sizeView)
-                        card.addView(
-                            textCol,
-                            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                                rightMargin = TransferUiUtil.dp(context, 8)
+                        textCol.addView(
+                            TextView(context).apply {
+                                text = ch.name
+                                textSize = 13.2f
+                                setTypeface(typeface, Typeface.BOLD)
+                                setTextColor(Color.parseColor("#0F172A"))
+                                maxLines = 2
+                                ellipsize = TextUtils.TruncateAt.END
                             }
                         )
-
-                        val badge = TransferUiUtil.makeCheckBadge(context, isChecked, 24)
-                        card.addView(badge, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 24), TransferUiUtil.dp(context, 24)))
-
-                        card.setOnClickListener {
-                            if (ch in checkedChapters) checkedChapters.remove(ch)
-                            else checkedChapters.add(ch)
-                            val now = ch in checkedChapters
-                            card.background = TransferUiUtil.roundedBg(
-                                TransferUiUtil.cardBg,
-                                8,
-                                context,
-                                if (now) TransferUiUtil.accentBlue else TransferUiUtil.dividerColor,
-                                if (now) 2 else 1
-                            )
-                            if (now) {
-                                badge.text = "✓"
-                                badge.setTextColor(Color.WHITE)
-                                badge.background = TransferUiUtil.roundedBg(TransferUiUtil.accentBlue, 12, context, Color.WHITE, 1)
-                            } else {
-                                badge.text = ""
-                                badge.setTextColor(Color.TRANSPARENT)
-                                badge.background = TransferUiUtil.roundedBg(Color.parseColor("#E6FFFFFF"), 12, context, TransferUiUtil.uncheckedBorder, 2)
+                        val fmt = if (ch.files.size == 1 && ch.files.first().relPath.endsWith(".cbz", true)) "CBZ" else "${ch.files.size} file"
+                        textCol.addView(
+                            TextView(context).apply {
+                                text = "${TransferUiUtil.formatSize(ch.totalBytes)} · $fmt"
+                                textSize = 11.4f
+                                setTextColor(Color.parseColor("#64748B"))
                             }
-                            updateSummary()
-                        }
-                        card
+                        )
+                        rowLayout.addView(
+                            textCol,
+                            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                rightMargin = TransferUiUtil.dp(context, 10)
+                            }
+                        )
+                        val badge = TransferUiUtil.makeCleanCheckView(context, isChecked, 19)
+                        rowLayout.addView(badge, LinearLayout.LayoutParams(TransferUiUtil.dp(context, 19), TransferUiUtil.dp(context, 19)))
+                        rowLayout
                     }
                 }
             }
         }
         listView.adapter = adapter
 
-        val listHeight = (context.resources.displayMetrics.heightPixels * 0.56).toInt()
+        val longPressRunnable = Runnable {
+            val pos = pendingPos
+            if (pos in rows.indices) {
+                val r = rows[pos]
+                if (r is ChapterRow.Item) {
+                    dragActive = true
+                    dragLastPos = pos
+                    dragTargetChecked = r.chapter !in checkedChapters
+                    listView.requestDisallowInterceptTouchEvent(true)
+                    if (dragTargetChecked) checkedChapters.add(r.chapter) else checkedChapters.remove(r.chapter)
+                    adapter.notifyDataSetChanged()
+                    updateSummary()
+                }
+            }
+        }
+
+        // Single tap toggles chapter / header; long-press + drag sweeps & auto-checks/unchecks chapters
+        listView.setOnItemClickListener { _, _, position, _ ->
+            if (dragActive) return@setOnItemClickListener
+            when (val row = rows.getOrNull(position)) {
+                is ChapterRow.Header -> {
+                    val cur = expandedMap[row.mangaTitle] == true
+                    expandedMap[row.mangaTitle] = !cur
+                    rebuildRows()
+                    adapter.notifyDataSetChanged()
+                }
+                is ChapterRow.Item -> {
+                    val ch = row.chapter
+                    if (ch in checkedChapters) checkedChapters.remove(ch) else checkedChapters.add(ch)
+                    adapter.notifyDataSetChanged()
+                    updateSummary()
+                }
+                null -> Unit
+            }
+        }
+
+        listView.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    dragStartX = event.x
+                    dragStartY = event.y
+                    pendingPos = listView.pointToPosition(event.x.toInt(), event.y.toInt())
+                    if (pendingPos in rows.indices && rows[pendingPos] is ChapterRow.Item) {
+                        dragHandler.removeCallbacks(longPressRunnable)
+                        dragHandler.postDelayed(longPressRunnable, 240L)
+                    }
+                    false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!dragActive) {
+                        val dx = Math.abs(event.x - dragStartX)
+                        val dy = Math.abs(event.y - dragStartY)
+                        if (dx > TransferUiUtil.dp(context, 10) || dy > TransferUiUtil.dp(context, 10)) {
+                            dragHandler.removeCallbacks(longPressRunnable)
+                        }
+                        false
+                    } else {
+                        val curPos = listView.pointToPosition(event.x.toInt(), event.y.toInt())
+                        if (curPos in rows.indices && curPos != dragLastPos) {
+                            val from = minOf(if (dragLastPos in rows.indices) dragLastPos else curPos, curPos)
+                            val to = maxOf(if (dragLastPos in rows.indices) dragLastPos else curPos, curPos)
+                            var changed = false
+                            for (i in from..to) {
+                                val item = rows[i]
+                                if (item is ChapterRow.Item) {
+                                    val was = item.chapter in checkedChapters
+                                    if (was != dragTargetChecked) {
+                                        if (dragTargetChecked) checkedChapters.add(item.chapter) else checkedChapters.remove(item.chapter)
+                                        changed = true
+                                    }
+                                }
+                            }
+                            dragLastPos = curPos
+                            if (changed) {
+                                adapter.notifyDataSetChanged()
+                                updateSummary()
+                            }
+                        }
+                        true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    dragHandler.removeCallbacks(longPressRunnable)
+                    val wasDragging = dragActive
+                    dragActive = false
+                    dragLastPos = -1
+                    pendingPos = -1
+                    listView.requestDisallowInterceptTouchEvent(false)
+                    wasDragging
+                }
+                else -> false
+            }
+        }
+
+        val listHeight = (context.resources.displayMetrics.heightPixels * 0.48).toInt()
         rootLayout.addView(listView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, listHeight))
 
         val bottomRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-            addView(backBtn)
-            addView(
-                downloadBtn,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    leftMargin = TransferUiUtil.dp(context, 8)
-                }
-            )
+            addView(backBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = TransferUiUtil.dp(context, 8)
+            })
+            addView(downloadBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
         rootLayout.addView(
             bottomRow,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = TransferUiUtil.dp(context, 10)
+                topMargin = TransferUiUtil.dp(context, 12)
             }
         )
 
@@ -2881,6 +3079,7 @@ object ComicTransferDialog {
             }
         }
         dialog.show()
+        TransferUiUtil.applyTransparentWindow(dialog)
     }
 
     private fun showOtherFilesPicker(context: Context, host: String, docs: List<SharedDoc>) {
