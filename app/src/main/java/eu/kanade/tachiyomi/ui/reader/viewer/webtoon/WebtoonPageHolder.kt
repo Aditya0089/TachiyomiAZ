@@ -435,7 +435,7 @@ class WebtoonPageHolder(
                     }
                 )
                 setMinimumDpi(90)
-                setMinimumTileDpi(180)
+                setMinimumTileDpi(160)
                 setCropBorders(config.imageCropBorders)
                 setOnImageEventListener(
                     object : SubsamplingScaleImageView.DefaultOnImageEventListener() {
