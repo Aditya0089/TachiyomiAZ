@@ -32,6 +32,7 @@ import android.util.LruCache
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.AbsListView
 import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -172,50 +173,180 @@ private object TransferUiUtil {
     /**
      * Modern compact circular checkmark badge matching the approved 19dp white-ringed design.
      */
-    fun makeCleanCheckView(context: Context, checked: Boolean, sizeDp: Int = 19): View {
-        val px = dp(context, sizeDp)
-        return object : View(context) {
-            var isChecked: Boolean = checked
-                set(value) {
-                    if (field != value) {
-                        field = value
-                        invalidate()
+    class CleanCheckView(context: Context, checked: Boolean, sizeDp: Int = 19) : View(context) {
+        var isChecked: Boolean = checked
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val checkedColor = Color.parseColor("#1B68C8")
+        private val uncheckedColor = Color.argb(62, 15, 23, 42)
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.WHITE
+            strokeWidth = 1.5f * context.resources.displayMetrics.density
+        }
+        private val checkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.WHITE
+            strokeWidth = 2.1f * context.resources.displayMetrics.density
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val checkPath = Path()
+
+        init {
+            val px = dp(context, sizeDp)
+            layoutParams = ViewGroup.LayoutParams(px, px)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val cx = width / 2f
+            val cy = height / 2f
+            val r = (minOf(width, height) / 2f) - (ringPaint.strokeWidth / 2f) - 0.5f
+            if (r <= 0f) return
+            fillPaint.color = if (isChecked) checkedColor else uncheckedColor
+            canvas.drawCircle(cx, cy, r, fillPaint)
+            canvas.drawCircle(cx, cy, r, ringPaint)
+            if (isChecked) {
+                checkPath.reset()
+                checkPath.moveTo(cx - r * 0.42f, cy + r * 0.02f)
+                checkPath.lineTo(cx - r * 0.12f, cy + r * 0.34f)
+                checkPath.lineTo(cx + r * 0.46f, cy - r * 0.30f)
+                canvas.drawPath(checkPath, checkPaint)
+            }
+        }
+    }
+
+    fun makeCleanCheckView(context: Context, checked: Boolean, sizeDp: Int = 19): CleanCheckView {
+        return CleanCheckView(context, checked, sizeDp)
+    }
+
+    /**
+     * Reusable long-press + drag multi-select with smooth 60fps edge auto-scrolling
+     * for both ListView and GridView.
+     */
+    fun attachDragSelectAutoScroll(
+        view: AbsListView,
+        isSelectable: (position: Int) -> Boolean,
+        isChecked: (position: Int) -> Boolean,
+        setRangeChecked: (from: Int, to: Int, checked: Boolean) -> Unit,
+        onDragFinished: () -> Unit
+    ) {
+        val ctx = view.context
+        val handler = Handler(Looper.getMainLooper())
+        val touchSlop = dp(ctx, 10)
+        val edgeZone = dp(ctx, 56)
+        val minStep = dp(ctx, 5).toFloat()
+        val maxStep = dp(ctx, 18).toFloat()
+
+        var dragActive = false
+        var dragTargetChecked = true
+        var dragLastPos = -1
+        var pendingPos = -1
+        var startX = 0f
+        var startY = 0f
+        var lastX = 0f
+        var lastY = 0f
+        var suppressClick = false
+
+        fun applySweep() {
+            val curPos = view.pointToPosition(lastX.toInt(), lastY.toInt())
+            if (curPos != AbsListView.INVALID_POSITION && curPos != dragLastPos) {
+                val from = if (dragLastPos != AbsListView.INVALID_POSITION) minOf(dragLastPos, curPos) else curPos
+                val to = if (dragLastPos != AbsListView.INVALID_POSITION) maxOf(dragLastPos, curPos) else curPos
+                setRangeChecked(from, to, dragTargetChecked)
+                dragLastPos = curPos
+            }
+        }
+
+        val autoScrollRunnable = object : Runnable {
+            override fun run() {
+                if (!dragActive) return
+                val h = view.height
+                if (h > 0) {
+                    val delta = when {
+                        lastY > h - edgeZone -> {
+                            val ratio = ((lastY - (h - edgeZone)) / edgeZone.toFloat()).coerceIn(0f, 1.5f)
+                            (minStep + (maxStep - minStep) * ratio).toInt()
+                        }
+                        lastY < edgeZone -> {
+                            val ratio = (((edgeZone - lastY) / edgeZone.toFloat())).coerceIn(0f, 1.5f)
+                            -(minStep + (maxStep - minStep) * ratio).toInt()
+                        }
+                        else -> 0
+                    }
+                    if (delta != 0) {
+                        view.smoothScrollBy(delta, 0)
+                        applySweep()
                     }
                 }
-            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-            private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                color = Color.WHITE
-                strokeWidth = dp(context, 15) / 10f
+                handler.postDelayed(this, 16L)
             }
-            private val checkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                color = Color.WHITE
-                strokeWidth = dp(context, 22) / 10f
-                strokeCap = Paint.Cap.ROUND
-                strokeJoin = Paint.Join.ROUND
-            }
-            private val checkPath = Path()
+        }
 
-            override fun onDraw(canvas: Canvas) {
-                val cx = width / 2f
-                val cy = height / 2f
-                val strokeHalf = ringPaint.strokeWidth / 2f
-                val r = (minOf(width, height) / 2f) - strokeHalf - 0.5f
-                if (r <= 0f) return
-                fillPaint.color = if (isChecked) Color.parseColor("#1B68C8") else Color.argb(62, 15, 23, 42)
-                canvas.drawCircle(cx, cy, r, fillPaint)
-                canvas.drawCircle(cx, cy, r, ringPaint)
-                if (isChecked) {
-                    checkPath.reset()
-                    checkPath.moveTo(cx - r * 0.42f, cy + r * 0.02f)
-                    checkPath.lineTo(cx - r * 0.12f, cy + r * 0.34f)
-                    checkPath.lineTo(cx + r * 0.46f, cy - r * 0.30f)
-                    canvas.drawPath(checkPath, checkPaint)
-                }
+        val longPressRunnable = Runnable {
+            val pos = pendingPos
+            if (pos != AbsListView.INVALID_POSITION && isSelectable(pos)) {
+                dragActive = true
+                suppressClick = true
+                dragLastPos = pos
+                dragTargetChecked = !isChecked(pos)
+                view.requestDisallowInterceptTouchEvent(true)
+                setRangeChecked(pos, pos, dragTargetChecked)
+                handler.removeCallbacks(autoScrollRunnable)
+                handler.postDelayed(autoScrollRunnable, 16L)
             }
-        }.apply {
-            layoutParams = ViewGroup.LayoutParams(px, px)
+        }
+
+        view.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = event.x
+                    startY = event.y
+                    lastX = event.x
+                    lastY = event.y
+                    suppressClick = false
+                    pendingPos = view.pointToPosition(event.x.toInt(), event.y.toInt())
+                    if (pendingPos != AbsListView.INVALID_POSITION && isSelectable(pendingPos)) {
+                        handler.removeCallbacks(longPressRunnable)
+                        handler.postDelayed(longPressRunnable, 240L)
+                    }
+                    false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    lastX = event.x
+                    lastY = event.y
+                    if (!dragActive) {
+                        if (Math.abs(event.x - startX) > touchSlop || Math.abs(event.y - startY) > touchSlop) {
+                            handler.removeCallbacks(longPressRunnable)
+                        }
+                        false
+                    } else {
+                        applySweep()
+                        true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    handler.removeCallbacks(longPressRunnable)
+                    handler.removeCallbacks(autoScrollRunnable)
+                    val wasDragging = dragActive
+                    dragActive = false
+                    dragLastPos = -1
+                    pendingPos = -1
+                    view.requestDisallowInterceptTouchEvent(false)
+                    if (wasDragging) {
+                        onDragFinished()
+                        true
+                    } else {
+                        suppressClick
+                    }
+                }
+                else -> false
+            }
         }
     }
 
@@ -1587,9 +1718,9 @@ object ComicTransferDialog {
 
         val dialog = AlertDialog.Builder(context)
             .setView(rootLayout)
-            .setCancelable(true)
-            .setOnCancelListener { stopServer() }
+            .setCancelable(false)
             .create()
+        dialog.setCanceledOnTouchOutside(false)
 
         stopBtn.setOnClickListener {
             stopServer()
@@ -1716,8 +1847,9 @@ object ComicTransferDialog {
 
         val dialog = AlertDialog.Builder(context)
             .setView(rootLayout)
-            .setCancelable(true)
+            .setCancelable(false)
             .create()
+        dialog.setCanceledOnTouchOutside(false)
 
         val runScan = {
             sendersContainer.removeAllViews()
@@ -2488,10 +2620,33 @@ object ComicTransferDialog {
             updateSummary()
         }
 
+        TransferUiUtil.attachDragSelectAutoScroll(
+            view = gridView,
+            isSelectable = { pos -> pos in filtered.indices },
+            isChecked = { pos -> filtered.getOrNull(pos)?.key in selectedKeys },
+            setRangeChecked = { from, to, checked ->
+                var changed = false
+                for (i in from..to) {
+                    val m = filtered.getOrNull(i) ?: continue
+                    val was = m.key in selectedKeys
+                    if (was != checked) {
+                        if (checked) selectedKeys.add(m.key) else selectedKeys.remove(m.key)
+                        changed = true
+                    }
+                }
+                if (changed) {
+                    adapter.notifyDataSetChanged()
+                    updateSummary()
+                }
+            },
+            onDragFinished = { updateSummary() }
+        )
+
         val dialog = AlertDialog.Builder(context)
             .setView(rootLayout)
-            .setCancelable(true)
+            .setCancelable(false)
             .create()
+        dialog.setCanceledOnTouchOutside(false)
 
         cancelBtn.setOnClickListener {
             dialog.dismiss()
@@ -2572,8 +2727,9 @@ object ComicTransferDialog {
         )
         val loading = AlertDialog.Builder(context)
             .setView(loadRoot)
-            .setCancelable(true)
+            .setCancelable(false)
             .create()
+        loading.setCanceledOnTouchOutside(false)
         loading.show()
         TransferUiUtil.applyTransparentWindow(loading)
 
@@ -2937,25 +3093,34 @@ object ComicTransferDialog {
         }
         listView.adapter = adapter
 
-        val longPressRunnable = Runnable {
-            val pos = pendingPos
-            if (pos in rows.indices) {
-                val r = rows[pos]
-                if (r is ChapterRow.Item) {
-                    dragActive = true
-                    dragLastPos = pos
-                    dragTargetChecked = r.chapter !in checkedChapters
-                    listView.requestDisallowInterceptTouchEvent(true)
-                    if (dragTargetChecked) checkedChapters.add(r.chapter) else checkedChapters.remove(r.chapter)
+        TransferUiUtil.attachDragSelectAutoScroll(
+            view = listView,
+            isSelectable = { pos -> rows.getOrNull(pos) is ChapterRow.Item },
+            isChecked = { pos ->
+                val r = rows.getOrNull(pos)
+                r is ChapterRow.Item && r.chapter in checkedChapters
+            },
+            setRangeChecked = { from, to, checked ->
+                var changed = false
+                for (i in from..to) {
+                    val r = rows.getOrNull(i)
+                    if (r is ChapterRow.Item) {
+                        val was = r.chapter in checkedChapters
+                        if (was != checked) {
+                            if (checked) checkedChapters.add(r.chapter) else checkedChapters.remove(r.chapter)
+                            changed = true
+                        }
+                    }
+                }
+                if (changed) {
                     adapter.notifyDataSetChanged()
                     updateSummary()
                 }
-            }
-        }
+            },
+            onDragFinished = { adapter.notifyDataSetChanged() }
+        )
 
-        // Single tap toggles chapter / header; long-press + drag sweeps & auto-checks/unchecks chapters
         listView.setOnItemClickListener { _, _, position, _ ->
-            if (dragActive) return@setOnItemClickListener
             when (val row = rows.getOrNull(position)) {
                 is ChapterRow.Header -> {
                     val cur = expandedMap[row.mangaTitle] == true
@@ -2970,64 +3135,6 @@ object ComicTransferDialog {
                     updateSummary()
                 }
                 null -> Unit
-            }
-        }
-
-        listView.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    dragStartX = event.x
-                    dragStartY = event.y
-                    pendingPos = listView.pointToPosition(event.x.toInt(), event.y.toInt())
-                    if (pendingPos in rows.indices && rows[pendingPos] is ChapterRow.Item) {
-                        dragHandler.removeCallbacks(longPressRunnable)
-                        dragHandler.postDelayed(longPressRunnable, 240L)
-                    }
-                    false
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (!dragActive) {
-                        val dx = Math.abs(event.x - dragStartX)
-                        val dy = Math.abs(event.y - dragStartY)
-                        if (dx > TransferUiUtil.dp(context, 10) || dy > TransferUiUtil.dp(context, 10)) {
-                            dragHandler.removeCallbacks(longPressRunnable)
-                        }
-                        false
-                    } else {
-                        val curPos = listView.pointToPosition(event.x.toInt(), event.y.toInt())
-                        if (curPos in rows.indices && curPos != dragLastPos) {
-                            val from = minOf(if (dragLastPos in rows.indices) dragLastPos else curPos, curPos)
-                            val to = maxOf(if (dragLastPos in rows.indices) dragLastPos else curPos, curPos)
-                            var changed = false
-                            for (i in from..to) {
-                                val item = rows[i]
-                                if (item is ChapterRow.Item) {
-                                    val was = item.chapter in checkedChapters
-                                    if (was != dragTargetChecked) {
-                                        if (dragTargetChecked) checkedChapters.add(item.chapter) else checkedChapters.remove(item.chapter)
-                                        changed = true
-                                    }
-                                }
-                            }
-                            dragLastPos = curPos
-                            if (changed) {
-                                adapter.notifyDataSetChanged()
-                                updateSummary()
-                            }
-                        }
-                        true
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    dragHandler.removeCallbacks(longPressRunnable)
-                    val wasDragging = dragActive
-                    dragActive = false
-                    dragLastPos = -1
-                    pendingPos = -1
-                    listView.requestDisallowInterceptTouchEvent(false)
-                    wasDragging
-                }
-                else -> false
             }
         }
 
@@ -3062,8 +3169,9 @@ object ComicTransferDialog {
 
         val dialog = AlertDialog.Builder(context)
             .setView(rootLayout)
-            .setCancelable(true)
+            .setCancelable(false)
             .create()
+        dialog.setCanceledOnTouchOutside(false)
 
         backBtn.setOnClickListener {
             dialog.dismiss()
@@ -3283,6 +3391,29 @@ object ComicTransferDialog {
         updateFilterTabs()
         updateSummary()
 
+        TransferUiUtil.attachDragSelectAutoScroll(
+            view = listView,
+            isSelectable = { pos -> pos in filteredDocs().indices },
+            isChecked = { pos -> filteredDocs().getOrNull(pos) in checkedDocs },
+            setRangeChecked = { from, to, checked ->
+                val list = filteredDocs()
+                var changed = false
+                for (i in from..to) {
+                    val d = list.getOrNull(i) ?: continue
+                    val was = d in checkedDocs
+                    if (was != checked) {
+                        if (checked) checkedDocs.add(d) else checkedDocs.remove(d)
+                        changed = true
+                    }
+                }
+                if (changed) {
+                    adapter.notifyDataSetChanged()
+                    updateSummary()
+                }
+            },
+            onDragFinished = { updateSummary() }
+        )
+
         val listHeight = (context.resources.displayMetrics.heightPixels * 0.44).toInt()
         rootLayout.addView(
             listView,
@@ -3302,8 +3433,9 @@ object ComicTransferDialog {
 
         val dialog = AlertDialog.Builder(context)
             .setView(rootLayout)
-            .setCancelable(true)
+            .setCancelable(false)
             .create()
+        dialog.setCanceledOnTouchOutside(false)
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
 
         cancelBtn.setOnClickListener { dialog.dismiss() }
@@ -3408,9 +3540,9 @@ object ComicTransferDialog {
 
         val dialog = AlertDialog.Builder(context)
             .setView(root)
-            .setCancelable(true)
-            .setOnCancelListener { cancelled.set(true) }
+            .setCancelable(false)
             .create()
+        dialog.setCanceledOnTouchOutside(false)
 
         cancelBtn.setOnClickListener {
             cancelled.set(true)
@@ -4025,9 +4157,9 @@ object ComicTransferDialog {
 
         val dialog = AlertDialog.Builder(context)
             .setView(root)
-            .setCancelable(true)
-            .setOnCancelListener { cancelled.set(true) }
+            .setCancelable(false)
             .create()
+        dialog.setCanceledOnTouchOutside(false)
 
         cancelBtn.setOnClickListener {
             cancelled.set(true)
@@ -5562,10 +5694,95 @@ object ComicTransferDialog {
             updateSummary()
         }
 
+        val dialogHolder = arrayOfNulls<AlertDialog>(1)
+        val closeBtn = TextView(context).apply {
+            text = "Tutup"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#1B68C8"))
+            background = TransferUiUtil.roundedBg(Color.parseColor("#F1F5F9"), 10, context)
+            setPadding(0, TransferUiUtil.dp(context, 10), 0, TransferUiUtil.dp(context, 10))
+            setOnClickListener { dialogHolder[0]?.dismiss() }
+        }
+        root.addView(
+            closeBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = TransferUiUtil.dp(context, 8)
+            }
+        )
+        root.background = TransferUiUtil.roundedBg(Color.WHITE, 20, context, Color.parseColor("#E2E8F0"), 1)
+
+        TransferUiUtil.attachDragSelectAutoScroll(
+            view = gridView,
+            isSelectable = { pos -> filteredItems.getOrNull(pos)?.let { !it.isFolder && it.uri != null } == true },
+            isChecked = { pos -> filteredItems.getOrNull(pos)?.key in selected },
+            setRangeChecked = { from, to, checked ->
+                var changed = false
+                for (i in from..to) {
+                    val entry = filteredItems.getOrNull(i) ?: continue
+                    if (entry.isFolder || entry.uri == null) continue
+                    val was = selected.containsKey(entry.key)
+                    if (was != checked) {
+                        if (checked) {
+                            selected[entry.key] = SharedDoc(
+                                id = selected.size + 1,
+                                name = entry.exportName,
+                                size = entry.size,
+                                uri = entry.uri
+                            )
+                        } else {
+                            selected.remove(entry.key)
+                        }
+                        changed = true
+                    }
+                }
+                if (changed) {
+                    gridAdapter.notifyDataSetChanged()
+                    updateSummary()
+                }
+            },
+            onDragFinished = { updateSummary() }
+        )
+
+        TransferUiUtil.attachDragSelectAutoScroll(
+            view = listView,
+            isSelectable = { pos -> filteredItems.getOrNull(pos)?.let { !it.isFolder && it.uri != null } == true },
+            isChecked = { pos -> filteredItems.getOrNull(pos)?.key in selected },
+            setRangeChecked = { from, to, checked ->
+                var changed = false
+                for (i in from..to) {
+                    val entry = filteredItems.getOrNull(i) ?: continue
+                    if (entry.isFolder || entry.uri == null) continue
+                    val was = selected.containsKey(entry.key)
+                    if (was != checked) {
+                        if (checked) {
+                            selected[entry.key] = SharedDoc(
+                                id = selected.size + 1,
+                                name = entry.exportName,
+                                size = entry.size,
+                                uri = entry.uri
+                            )
+                        } else {
+                            selected.remove(entry.key)
+                        }
+                        changed = true
+                    }
+                }
+                if (changed) {
+                    listAdapter.notifyDataSetChanged()
+                    updateSummary()
+                }
+            },
+            onDragFinished = { updateSummary() }
+        )
+
         val dialog = AlertDialog.Builder(context)
             .setView(root)
-            .setNegativeButton("Tutup", null)
+            .setCancelable(false)
             .create()
+        dialogHolder[0] = dialog
+        dialog.setCanceledOnTouchOutside(false)
 
         sysPickerBtn.setOnClickListener {
             dialog.dismiss()
@@ -5588,6 +5805,7 @@ object ComicTransferDialog {
         }
 
         dialog.showWithVisibleButtons()
+        TransferUiUtil.applyTransparentWindow(dialog)
         updateSummary()
         loadCurrentTab()
     }
