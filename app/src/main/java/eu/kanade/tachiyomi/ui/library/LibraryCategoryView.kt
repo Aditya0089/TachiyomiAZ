@@ -112,6 +112,8 @@ constructor(context: Context, attrs: AttributeSet? = null) :
         adapter = LibraryCategoryAdapter(this, controller)
 
         recycler.setHasFixedSize(true)
+        recycler.setItemViewCacheSize(24)
+        recycler.itemAnimator = null
         recycler.adapter = adapter
         binding.swipeRefresh.addView(recycler)
 
