@@ -421,6 +421,9 @@
     <string name="theme_system">Ikuti sistem</string>
     <string name="theme_dark_blue">Biru gelap</string>
     <string name="theme_dark_amoled">Hitam AMOLED</string>
+    <string name="theme_custom">Background kustom</string>
+    <string name="theme_custom_saved">Background kustom disimpan</string>
+    <string name="theme_custom_failed">Gagal menyimpan background kustom</string>
     <string name="pref_manage_notifications">Kelola notifikasi</string>
     <string name="pref_category_security">Keamanan</string>
     <string name="unlock_app">Buka Tachiyomi</string>
