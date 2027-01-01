@@ -34,14 +34,25 @@
 
         </eu.kanade.tachiyomi.widget.ElevationAppBarLayout>
 
-        <com.bluelinelabs.conductor.ChangeHandlerFrameLayout
-            android:id="@+id/controller_container"
+        <FrameLayout
             android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:scaleType="fitXY"
-            android:gravity="center"
-            android:background="?attr/backgroundImage"
-        />
+            android:layout_height="match_parent">
+
+            <ImageView
+                android:id="@+id/custom_background_image"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:scaleType="fitXY"
+                android:visibility="gone"
+                android:contentDescription="@null"/>
+
+            <com.bluelinelabs.conductor.ChangeHandlerFrameLayout
+                android:id="@+id/controller_container"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:background="?attr/backgroundImage"/>
+
+        </FrameLayout>
 
     </LinearLayout>
 
