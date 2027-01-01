@@ -162,6 +162,9 @@
     <string name="theme_dark_amoled">AMOLED black</string>
     <string name="theme_dark_red">Black-Red</string>
     <string name="theme_fumo">Naruto</string>
+    <string name="theme_custom">Custom background</string>
+    <string name="theme_custom_saved">Custom background saved</string>
+    <string name="theme_custom_failed">Failed to save custom background</string>
     <string name="pref_start_screen">Start screen</string>
     <string name="pref_language">Language</string>
     <string name="system_default">Default</string>

@@ -79,6 +79,12 @@
     <!--===========-->
     <!-- Main Theme-->
     <!--===========-->
+    <style name="Theme.Tachiyomi.Light.Custom" parent="Theme.Tachiyomi.Light">
+        <item name="backgroundImage">@android:color/transparent</item>
+        <item name="android:colorBackground">@android:color/transparent</item>
+        <item name="mangaInfoBG">@color/md_black_1000_30</item>
+    </style>
+
     <style name="Theme.Tachiyomi.Light" parent="Theme.Base">
         <item name="backgroundImage">@android:color/transparent</item>
         <item name="android:windowDrawsSystemBarBackgrounds">true</item>
@@ -277,6 +283,12 @@
         <item name="colorLibrarySelection">@color/selectorColorDark</item>
         <item name="colorLibrarySelectionActive">@color/selectorColorDark</item>
         <item name="navigation_view_theme">@style/Theme.Widget.NavigationView.Amoled</item>
+    </style>
+
+    <style name="Theme.Tachiyomi.Dark.Custom" parent="Theme.Tachiyomi.Dark">
+        <item name="backgroundImage">@android:color/transparent</item>
+        <item name="android:colorBackground">@android:color/transparent</item>
+        <item name="mangaInfoBG">@color/md_black_1000_30</item>
     </style>
 
     <style name="Theme.Tachiyomi.Red" parent="Theme.Tachiyomi.Amoled">
