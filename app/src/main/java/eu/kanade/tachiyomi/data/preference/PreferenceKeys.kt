@@ -10,6 +10,8 @@ object PreferenceKeys {
 
     const val themeDark = "pref_theme_dark_key"
 
+    const val customBackgroundUri = "pref_custom_background_uri"
+
     const val confirmExit = "pref_confirm_exit"
 
     const val rotation = "pref_rotation_type_key"

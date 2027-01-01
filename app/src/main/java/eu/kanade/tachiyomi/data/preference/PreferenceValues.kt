@@ -16,7 +16,8 @@ object PreferenceValues {
         default,
         blue,
         smoothie,
-        fumo
+        fumo,
+        custom
     }
 
     // Keys are lowercase to match legacy string values
@@ -24,7 +25,8 @@ object PreferenceValues {
         default,
         blue,
         amoled,
-        red
+        red,
+        custom
     }
 
     enum class DisplayMode {

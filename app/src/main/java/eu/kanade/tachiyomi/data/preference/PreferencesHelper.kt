@@ -89,6 +89,8 @@ class PreferencesHelper(val context: Context) : DownloadPreferences {
 
     fun themeDark() = flowPrefs.getEnum(Keys.themeDark, Values.DarkThemeVariant.default)
 
+    fun customBackgroundUri() = flowPrefs.getString(Keys.customBackgroundUri, "")
+
     fun rotation() = flowPrefs.getInt(Keys.rotation, 1)
 
     fun pageTransitions() = flowPrefs.getBoolean(Keys.enableTransitions, true)
