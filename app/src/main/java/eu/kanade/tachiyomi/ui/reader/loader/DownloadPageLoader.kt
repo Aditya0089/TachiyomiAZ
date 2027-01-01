@@ -24,6 +24,11 @@ class DownloadPageLoader(
 ) : PageLoader() {
     private val context by injectLazy<Application>()
 
+    companion object {
+        private val cacheLock = Any()
+        private const val MAX_CACHED_ARCHIVES = 5
+    }
+
     override suspend fun getPages(): List<ReaderPage> {
         val nameLower = chapterDir.name.orEmpty().lowercase(Locale.ROOT)
         if (chapterDir.isFile && (nameLower.endsWith(".cbz") || nameLower.endsWith(".zip"))) {
@@ -65,18 +70,32 @@ class DownloadPageLoader(
 
         return entryNames.mapIndexed { index, entryName ->
             ReaderPage(index) {
-                val bytes = ZipFile(localFile).use { zip ->
-                    val entry = zip.getEntry(entryName)
-                    if (entry != null) {
-                        zip.getInputStream(entry).use { it.readBytes() }
+                val bytes = try {
+                    val file = if (localFile.exists() && localFile.length() > 0L) {
+                        localFile
                     } else {
-                        ByteArray(0)
+                        resolveLocalArchiveFile()
                     }
+                    readZipEntryBytes(file, entryName)
+                } catch (_: Exception) {
+                    val refreshed = resolveLocalArchiveFile()
+                    readZipEntryBytes(refreshed, entryName)
+                }
+                if (bytes.isEmpty()) {
+                    throw Exception("CBZ entry is empty: $entryName")
                 }
                 ByteArrayInputStream(bytes)
             }.apply {
                 status = Page.READY
             }
+        }
+    }
+
+    private fun readZipEntryBytes(file: File, entryName: String): ByteArray {
+        return ZipFile(file).use { zip ->
+            val entry = zip.getEntry(entryName)
+                ?: throw Exception("CBZ entry not found: $entryName")
+            zip.getInputStream(entry).use { it.readBytes() }
         }
     }
 
@@ -89,24 +108,42 @@ class DownloadPageLoader(
             }
         }
 
-        val cacheName = "cbz_reader_${uri.toString().hashCode().toUInt()}.zip"
-        val target = File(context.cacheDir, cacheName)
-        val expectedSize = chapterDir.length()
+        synchronized(cacheLock) {
+            val cacheName = "cbz_reader_${uri.toString().hashCode().toUInt()}.zip"
+            val target = File(context.cacheDir, cacheName)
+            val expectedSize = chapterDir.length()
 
-        if (!target.exists() || (expectedSize > 0 && target.length() != expectedSize)) {
-            context.cacheDir.listFiles()
-                ?.filter { it.name.startsWith("cbz_reader_") && it.name != cacheName }
-                ?.forEach { it.delete() }
+            if (!target.exists() || target.length() == 0L || (expectedSize > 0 && target.length() != expectedSize)) {
+                val tmpFile = File(context.cacheDir, "$cacheName.tmp")
+                if (tmpFile.exists()) tmpFile.delete()
 
-            val input = context.contentResolver.openInputStream(uri)
-                ?: throw Exception("Failed to open CBZ archive")
-            input.use { src ->
-                target.outputStream().use { dst ->
-                    src.copyTo(dst, bufferSize = 64 * 1024)
+                val input = context.contentResolver.openInputStream(uri)
+                    ?: throw Exception("Failed to open CBZ archive")
+                input.use { src ->
+                    tmpFile.outputStream().use { dst ->
+                        src.copyTo(dst, bufferSize = 64 * 1024)
+                        dst.flush()
+                    }
+                }
+                if (target.exists()) target.delete()
+                if (!tmpFile.renameTo(target)) {
+                    tmpFile.copyTo(target, overwrite = true)
+                    tmpFile.delete()
                 }
             }
+
+            target.setLastModified(System.currentTimeMillis())
+
+            val cachedFiles = context.cacheDir.listFiles()
+                ?.filter { it.name.startsWith("cbz_reader_") && it.name.endsWith(".zip") }
+                ?.sortedByDescending { it.lastModified() }
+                .orEmpty()
+            cachedFiles.drop(MAX_CACHED_ARCHIVES)
+                .filter { it.name != cacheName }
+                .forEach { it.delete() }
+
+            return target
         }
-        return target
     }
 
     override fun getPage(page: ReaderPage): Flow<Int> {
