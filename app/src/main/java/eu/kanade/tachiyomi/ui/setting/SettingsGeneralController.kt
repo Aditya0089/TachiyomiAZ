@@ -1,9 +1,13 @@
 package eu.kanade.tachiyomi.ui.setting
 
+import android.app.Activity
 import android.content.Intent
+import android.net.Uri
+import android.webkit.MimeTypeMap
 import android.os.Build
 import android.provider.Settings
 import androidx.preference.PreferenceScreen
+import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.preference.asImmediateFlow
 import eu.kanade.tachiyomi.util.preference.defaultValue
@@ -16,10 +20,13 @@ import eu.kanade.tachiyomi.util.preference.preference
 import eu.kanade.tachiyomi.util.preference.preferenceCategory
 import eu.kanade.tachiyomi.util.preference.switchPreference
 import eu.kanade.tachiyomi.util.preference.titleRes
+import eu.kanade.tachiyomi.util.storage.DiskUtil
 import eu.kanade.tachiyomi.util.system.LocaleHelper
+import eu.kanade.tachiyomi.util.system.toast
 import exh.ui.lock.FingerLockPreference
 import exh.ui.lock.LockPreference
 import kotlinx.coroutines.flow.launchIn
+import java.io.File
 import java.util.Calendar
 import eu.kanade.tachiyomi.data.preference.PreferenceKeys as Keys
 import eu.kanade.tachiyomi.data.preference.PreferenceValues as Values
@@ -161,14 +168,16 @@ class SettingsGeneralController : SettingsController() {
                             R.string.theme_light_default,
                             R.string.theme_light_blue,
                             R.string.theme_smoothie,
-                            R.string.theme_fumo
+                            R.string.theme_fumo,
+                            R.string.theme_custom
                         )
                     entryValues =
                         arrayOf(
                             Values.LightThemeVariant.default.name,
                             Values.LightThemeVariant.blue.name,
                             Values.LightThemeVariant.smoothie.name,
-                            Values.LightThemeVariant.fumo.name
+                            Values.LightThemeVariant.fumo.name,
+                            Values.LightThemeVariant.custom.name
                         )
                     defaultValue = Values.LightThemeVariant.default.name
                     summary = "%s"
@@ -176,8 +185,10 @@ class SettingsGeneralController : SettingsController() {
                     preferences.themeMode().asImmediateFlow { isVisible = it != Values.ThemeMode.dark }
                         .launchIn(scope)
 
-                    onChange {
-                        if (preferences.themeMode().get() != Values.ThemeMode.dark) {
+                    onChange { newValue ->
+                        if (newValue == Values.LightThemeVariant.custom.name) {
+                            openCustomBackgroundPicker()
+                        } else if (preferences.themeMode().get() != Values.ThemeMode.dark) {
                             activity?.recreate()
                         }
                         true
@@ -191,14 +202,16 @@ class SettingsGeneralController : SettingsController() {
                             R.string.theme_dark_default,
                             R.string.theme_dark_blue,
                             R.string.theme_dark_amoled,
-                            R.string.theme_dark_red
+                            R.string.theme_dark_red,
+                            R.string.theme_custom
                         )
                     entryValues =
                         arrayOf(
                             Values.DarkThemeVariant.default.name,
                             Values.DarkThemeVariant.blue.name,
                             Values.DarkThemeVariant.amoled.name,
-                            Values.DarkThemeVariant.red.name
+                            Values.DarkThemeVariant.red.name,
+                            Values.DarkThemeVariant.custom.name
                         )
                     defaultValue = Values.DarkThemeVariant.default.name
                     summary = "%s"
@@ -206,8 +219,10 @@ class SettingsGeneralController : SettingsController() {
                     preferences.themeMode().asImmediateFlow { isVisible = it != Values.ThemeMode.light }
                         .launchIn(scope)
 
-                    onChange {
-                        if (preferences.themeMode().get() != Values.ThemeMode.light) {
+                    onChange { newValue ->
+                        if (newValue == Values.DarkThemeVariant.custom.name) {
+                            openCustomBackgroundPicker()
+                        } else if (preferences.themeMode().get() != Values.ThemeMode.light) {
                             activity?.recreate()
                         }
                         true
@@ -271,4 +286,82 @@ class SettingsGeneralController : SettingsController() {
             }
             // <-- EXH
         }
+
+    private fun openCustomBackgroundPicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "image/*"
+        }
+        startActivityForResult(intent, REQUEST_PICK_BACKGROUND)
+    }
+
+    override fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?
+    ) {
+        if (requestCode == REQUEST_PICK_BACKGROUND && resultCode == Activity.RESULT_OK) {
+            val sourceUri = data?.data ?: return
+            val ctx = activity ?: return
+            try {
+                val mime = ctx.contentResolver.getType(sourceUri)
+                val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "jpg"
+                val fileName = "$CUSTOM_BG_PREFIX.$ext"
+                val savedUri = copyBackgroundToDownloads(ctx, sourceUri, fileName)
+                preferences.customBackgroundUri().set(savedUri.toString())
+                ctx.toast(R.string.theme_custom_saved)
+                ctx.recreate()
+            } catch (_: Exception) {
+                ctx.toast(R.string.theme_custom_failed)
+            }
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    private fun copyBackgroundToDownloads(
+        ctx: Activity,
+        sourceUri: Uri,
+        fileName: String
+    ): Uri {
+        val downloadsDir = try {
+            UniFile.fromUri(ctx, Uri.parse(preferences.downloadsDirectory().get()))
+        } catch (_: Exception) {
+            null
+        }
+
+        if (downloadsDir != null && downloadsDir.exists() && downloadsDir.canWrite()) {
+            DiskUtil.createNoMediaFile(downloadsDir, ctx)
+            downloadsDir.listFiles()
+                ?.filter { it.name?.startsWith(CUSTOM_BG_PREFIX) == true }
+                ?.forEach { it.delete() }
+
+            val destFile = downloadsDir.createFile(fileName)
+            if (destFile != null) {
+                ctx.contentResolver.openInputStream(sourceUri)?.use { src ->
+                    destFile.openOutputStream().use { dst ->
+                        src.copyTo(dst, bufferSize = 64 * 1024)
+                    }
+                } ?: throw IllegalStateException("Cannot open selected image")
+                return destFile.uri
+            }
+        }
+
+        // Fallback to app private storage so deleting original image still won't break background
+        ctx.filesDir.listFiles()
+            ?.filter { it.name.startsWith(CUSTOM_BG_PREFIX) }
+            ?.forEach { it.delete() }
+        val fallback = File(ctx.filesDir, fileName)
+        ctx.contentResolver.openInputStream(sourceUri)?.use { src ->
+            fallback.outputStream().use { dst ->
+                src.copyTo(dst, bufferSize = 64 * 1024)
+            }
+        } ?: throw IllegalStateException("Cannot open selected image")
+        return Uri.fromFile(fallback)
+    }
+
+    companion object {
+        private const val REQUEST_PICK_BACKGROUND = 4021
+        private const val CUSTOM_BG_PREFIX = "custom_background"
+    }
 }
