@@ -4,7 +4,10 @@ import android.animation.ObjectAnimator
 import android.app.SearchManager
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
 import android.text.TextUtils
@@ -14,6 +17,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.graphics.drawable.DrawerArrowDrawable
 import androidx.appcompat.widget.Toolbar
+import androidx.core.content.ContextCompat
 import androidx.core.view.GravityCompat
 import androidx.drawerlayout.widget.DrawerLayout
 import com.bluelinelabs.conductor.Conductor
@@ -39,6 +43,7 @@ import eu.kanade.tachiyomi.ui.library.LibraryController
 import eu.kanade.tachiyomi.ui.manga.MangaController
 import eu.kanade.tachiyomi.ui.recent.history.HistoryController
 import eu.kanade.tachiyomi.ui.recent.updates.UpdatesController
+import eu.kanade.tachiyomi.ui.setting.SettingsController
 import eu.kanade.tachiyomi.ui.setting.SettingsMainController
 import eu.kanade.tachiyomi.ui.source.SourceController
 import eu.kanade.tachiyomi.ui.source.globalsearch.GlobalSearchController
@@ -86,6 +91,9 @@ class MainActivity : BaseActivity<MainActivityBinding>() {
 
     private var isConfirmingExit: Boolean = false
 
+    private var cachedBgUri: String = ""
+    private var cachedBgBitmap: Bitmap? = null
+
     // Idle-until-urgent
     private var firstPaint = false
     private val iuuQueue = LinkedList<() -> Unit>()
@@ -107,6 +115,7 @@ class MainActivity : BaseActivity<MainActivityBinding>() {
         super.onResume()
         getExtensionUpdates()
         LockActivityDelegate.onResume(this, router)
+        updateCustomBackground(router.backstack.lastOrNull()?.controller())
         if (!firstPaint) {
             binding.drawer.postDelayed(
                 {
@@ -391,6 +400,9 @@ class MainActivity : BaseActivity<MainActivityBinding>() {
         // Binding sometimes isn't actually instantiated yet somehow
         binding.navView.setNavigationItemSelectedListener(null)
         binding.toolbar.setNavigationOnClickListener(null)
+        binding.customBackgroundImage.setImageDrawable(null)
+        cachedBgBitmap?.recycle()
+        cachedBgBitmap = null
     }
 
     override fun onBackPressed() {
@@ -520,6 +532,111 @@ class MainActivity : BaseActivity<MainActivityBinding>() {
             binding.appbar.disableElevation()
         } else {
             binding.appbar.enableElevation()
+        }
+
+        updateCustomBackground(to)
+    }
+
+    private fun isNightMode(): Boolean {
+        return when (preferences.themeMode().get()) {
+            PreferenceValues.ThemeMode.dark -> true
+            PreferenceValues.ThemeMode.light -> false
+            PreferenceValues.ThemeMode.system -> {
+                resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+            }
+        }
+    }
+
+    private fun isCustomBackgroundTheme(): Boolean {
+        return if (isNightMode()) {
+            preferences.themeDark().get() == PreferenceValues.DarkThemeVariant.custom
+        } else {
+            preferences.themeLight().get() == PreferenceValues.LightThemeVariant.custom
+        }
+    }
+
+    private fun updateCustomBackground(controller: Controller?) {
+        val isSettings = controller is SettingsController || controller is SettingsMainController
+        val container = binding.controllerContainer
+        val bgView = binding.customBackgroundImage
+
+        if (isSettings) {
+            bgView.gone()
+            val solidColor = ContextCompat.getColor(
+                this,
+                if (isNightMode()) R.color.backgroundDark else R.color.backgroundLight
+            )
+            container.setBackgroundColor(solidColor)
+            return
+        }
+
+        if (!isCustomBackgroundTheme()) {
+            bgView.gone()
+            return
+        }
+
+        val uriString = preferences.customBackgroundUri().get()
+        if (uriString.isBlank()) {
+            bgView.gone()
+            val solidColor = ContextCompat.getColor(
+                this,
+                if (isNightMode()) R.color.backgroundDark else R.color.backgroundLight
+            )
+            container.setBackgroundColor(solidColor)
+            return
+        }
+
+        if (uriString != cachedBgUri || cachedBgBitmap == null || cachedBgBitmap?.isRecycled == true) {
+            cachedBgBitmap?.recycle()
+            cachedBgBitmap = decodeBackgroundBitmap(Uri.parse(uriString))
+            cachedBgUri = uriString
+        }
+
+        val bmp = cachedBgBitmap
+        if (bmp != null) {
+            container.setBackgroundColor(Color.TRANSPARENT)
+            bgView.setImageBitmap(bmp)
+            bgView.visible()
+        } else {
+            bgView.gone()
+            val solidColor = ContextCompat.getColor(
+                this,
+                if (isNightMode()) R.color.backgroundDark else R.color.backgroundLight
+            )
+            container.setBackgroundColor(solidColor)
+        }
+    }
+
+    private fun decodeBackgroundBitmap(uri: Uri): Bitmap? {
+        return try {
+            val metrics = resources.displayMetrics
+            val reqW = metrics.widthPixels.coerceAtLeast(720)
+            val reqH = metrics.heightPixels.coerceAtLeast(1280)
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, bounds)
+            }
+
+            var sampleSize = 1
+            if (bounds.outHeight > reqH || bounds.outWidth > reqW) {
+                val halfH = bounds.outHeight / 2
+                val halfW = bounds.outWidth / 2
+                while ((halfH / sampleSize) >= reqH && (halfW / sampleSize) >= reqW) {
+                    sampleSize *= 2
+                }
+            }
+
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, opts)
+            }
+        } catch (e: Exception) {
+            Timber.e(e, "Failed to decode custom background")
+            null
         }
     }
 
