@@ -82,7 +82,10 @@
     <style name="Theme.Tachiyomi.Light.Custom" parent="Theme.Tachiyomi.Light">
         <item name="backgroundImage">@android:color/transparent</item>
         <item name="android:colorBackground">@android:color/transparent</item>
-        <item name="mangaInfoBG">@color/md_black_1000_30</item>
+        <item name="colorSurface">@color/custom_light_surface</item>
+        <item name="md_background_color">@color/dialogLight</item>
+        <item name="actionModeBackground">?attr/colorPrimary</item>
+        <item name="mangaInfoBG">@color/custom_light_surface</item>
     </style>
 
     <style name="Theme.Tachiyomi.Light" parent="Theme.Base">
@@ -288,6 +291,9 @@
     <style name="Theme.Tachiyomi.Dark.Custom" parent="Theme.Tachiyomi.Dark">
         <item name="backgroundImage">@android:color/transparent</item>
         <item name="android:colorBackground">@android:color/transparent</item>
+        <item name="colorSurface">@color/custom_dark_surface</item>
+        <item name="md_background_color">@color/dialogDark</item>
+        <item name="actionModeBackground">?attr/colorPrimary</item>
         <item name="mangaInfoBG">@color/md_black_1000_30</item>
     </style>
 

@@ -57,6 +57,8 @@
     <color name="md_black_1000_38">#61000000</color>
     <color name="md_black_1000_12">#1F000000</color>
     <color name="md_black_1000_30">#4D000000</color>
+    <color name="custom_light_surface">#B8FFFFFF</color>
+    <color name="custom_dark_surface">#A6000000</color>
 
     <color name="md_white_1000">#FFFFFFFF</color>
     <color name="md_white_1000_70">#B3FFFFFF</color>
