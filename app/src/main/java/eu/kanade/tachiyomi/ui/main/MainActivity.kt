@@ -262,9 +262,7 @@ class MainActivity : BaseActivity<MainActivityBinding>() {
 
             // EXH -->
             // Perform EXH specific migrations
-            if (EXHMigrations.upgrade(preferences)) {
-                ChangelogDialogController().showDialog(router)
-            }
+            EXHMigrations.upgrade(preferences)
 
             initWhenIdle {
                 // Upload settings
