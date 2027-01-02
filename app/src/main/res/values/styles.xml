@@ -99,14 +99,14 @@
     </style>
 
     <style name="Theme.Widget.NavigationView.Light.Custom" parent="Theme.Widget.NavigationView.Light">
-        <item name="android:background">@color/custom_light_surface</item>
+        <item name="android:background">@android:color/transparent</item>
         <item name="android:backgroundTint">@null</item>
         <item name="itemBackground">@drawable/nav_item_bg_custom</item>
     </style>
 
     <style name="Theme.Widget.NavigationView.Dark.Custom" parent="Theme.Widget.NavigationView.Dark">
         <item name="colorOnSurface">@color/md_white_1000</item>
-        <item name="android:background">@color/custom_dark_surface</item>
+        <item name="android:background">@android:color/transparent</item>
         <item name="android:backgroundTint">@null</item>
         <item name="itemBackground">@drawable/nav_item_bg_custom</item>
     </style>
