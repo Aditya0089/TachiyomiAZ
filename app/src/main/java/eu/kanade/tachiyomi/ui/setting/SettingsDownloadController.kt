@@ -252,12 +252,18 @@ class SettingsDownloadController : SettingsController() {
                         progressBar.progress = 0
                     }
 
+                    var lastUiUpdate = 0L
                     mangas.forEachIndexed { index, manga ->
-                        withContext(Dispatchers.Main) {
-                            statusText.text = manga.title
-                            progressBar.progress = index + 1
-                            countText.text = "${index + 1} / $totalLibrary • Pustaka"
+                        val now = System.currentTimeMillis()
+                        if (now - lastUiUpdate >= 50L || index == totalLibrary - 1) {
+                            lastUiUpdate = now
+                            withContext(Dispatchers.Main) {
+                                statusText.text = manga.title
+                                progressBar.progress = index + 1
+                                countText.text = "${index + 1} / $totalLibrary • Pustaka"
+                            }
                         }
+                        if (manga.source == 0L) return@forEachIndexed
                         val source = sourceManager.getOrStub(manga.source)
                         for (dir in provider.findMangaDirs(manga, source)) {
                             libraryDirUris.add(dir.uri.toString())
@@ -274,7 +280,10 @@ class SettingsDownloadController : SettingsController() {
                     val orphanEntries = mutableListOf<CleanupEntry>()
                     val rootDir = UniFile.fromUri(act, Uri.parse(preferences.downloadsDirectory().get()))
                     val allMangaDirs = rootDir?.listFiles().orEmpty()
-                        .filter { it.isDirectory && !it.name.orEmpty().startsWith(".") }
+                        .filter {
+                            val name = it.name.orEmpty()
+                            it.isDirectory && !name.startsWith(".") && !name.equals("local", ignoreCase = true)
+                        }
                         .flatMap { sourceDir ->
                             sourceDir.listFiles().orEmpty()
                                 .filter { it.isDirectory && !it.name.orEmpty().startsWith(".") }
@@ -289,12 +298,17 @@ class SettingsDownloadController : SettingsController() {
                         }
                     }
 
+                    lastUiUpdate = 0L
                     allMangaDirs.forEachIndexed { index, mangaDir ->
                         val folderName = mangaDir.name.orEmpty().ifBlank { "Folder tanpa nama" }
-                        withContext(Dispatchers.Main) {
-                            statusText.text = folderName
-                            progressBar.progress = index + 1
-                            countText.text = "${index + 1} / $totalFolders • Folder download"
+                        val now = System.currentTimeMillis()
+                        if (now - lastUiUpdate >= 50L || index == totalFolders - 1) {
+                            lastUiUpdate = now
+                            withContext(Dispatchers.Main) {
+                                statusText.text = folderName
+                                progressBar.progress = index + 1
+                                countText.text = "${index + 1} / $totalFolders • Folder download"
+                            }
                         }
                         if (libraryDirUris.contains(mangaDir.uri.toString())) return@forEachIndexed
                         val chCount = mangaDir.listFiles().orEmpty().count { f ->
