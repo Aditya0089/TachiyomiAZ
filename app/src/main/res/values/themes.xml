@@ -86,6 +86,7 @@
         <item name="md_background_color">@color/dialogLight</item>
         <item name="actionModeBackground">?attr/colorPrimary</item>
         <item name="mangaInfoBG">@color/custom_light_surface</item>
+        <item name="navigation_view_theme">@style/Theme.Widget.NavigationView.Light.Custom</item>
     </style>
 
     <style name="Theme.Tachiyomi.Light" parent="Theme.Base">
@@ -295,6 +296,7 @@
         <item name="md_background_color">@color/dialogDark</item>
         <item name="actionModeBackground">?attr/colorPrimary</item>
         <item name="mangaInfoBG">@color/md_black_1000_30</item>
+        <item name="navigation_view_theme">@style/Theme.Widget.NavigationView.Dark.Custom</item>
     </style>
 
     <style name="Theme.Tachiyomi.Red" parent="Theme.Tachiyomi.Amoled">
