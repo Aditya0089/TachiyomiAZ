@@ -6,7 +6,13 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.text.TextUtils
 import android.text.format.Formatter
+import android.view.Gravity
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.preference.PreferenceScreen
 import com.afollestad.materialdialogs.MaterialDialog
@@ -190,49 +196,124 @@ class SettingsDownloadController : SettingsController() {
 
     private fun scanAndDeleteReadDownloads() {
         val act = activity ?: return
-        act.toast("Memindai folder download...")
-        scope.launch {
+        val dp = act.resources.displayMetrics.density
+        val pad = (20 * dp).toInt()
+
+        val container = LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, (12 * dp).toInt(), pad, (8 * dp).toInt())
+        }
+        val statusText = TextView(act).apply {
+            text = "Menyiapkan daftar komik..."
+            textSize = 14f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val progressBar = ProgressBar(act, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (12 * dp).toInt()
+                bottomMargin = (6 * dp).toInt()
+            }
+        }
+        val countText = TextView(act).apply {
+            text = ""
+            textSize = 12f
+            alpha = 0.7f
+            gravity = Gravity.END
+        }
+        container.addView(statusText)
+        container.addView(progressBar)
+        container.addView(countText)
+
+        var scanJob: kotlinx.coroutines.Job? = null
+        val progressDialog = AlertDialog.Builder(act)
+            .setTitle("Memindai folder download...")
+            .setView(container)
+            .setCancelable(false)
+            .setNegativeButton("Batal") { _, _ -> scanJob?.cancel() }
+            .show()
+
+        scanJob = scope.launch {
             val provider = DownloadProvider(act)
-            val entries = withContext(Dispatchers.IO) {
-                val mangas = db.getLibraryMangasAsFlow().first().distinctBy { it.id }
-                val libraryDirUris = HashSet<String>()
-                val readEntries = mutableListOf<CleanupEntry>()
+            val entries = try {
+                withContext(Dispatchers.IO) {
+                    val mangas = db.getLibraryMangasAsFlow().first().distinctBy { it.id }
+                    val libraryDirUris = HashSet<String>()
+                    val readEntries = mutableListOf<CleanupEntry>()
 
-                for (manga in mangas) {
-                    val source = sourceManager.getOrStub(manga.source)
-                    for (dir in provider.findMangaDirs(manga, source)) {
-                        libraryDirUris.add(dir.uri.toString())
+                    val totalLibrary = mangas.size
+                    withContext(Dispatchers.Main) {
+                        progressBar.isIndeterminate = totalLibrary == 0
+                        progressBar.max = totalLibrary.coerceAtLeast(1)
+                        progressBar.progress = 0
                     }
-                    val readDownloaded = db.getChapters(manga)
-                        .filter { it.read && downloadManager.isChapterDownloaded(it, manga, skipCache = true) }
-                    if (readDownloaded.isNotEmpty()) {
-                        val totalBytes = provider.findChapterDirs(readDownloaded, manga, source)
-                            .sumOf { uniFileSize(it) }
-                        readEntries.add(CleanupEntry.ReadInLibrary(manga, readDownloaded, totalBytes))
-                    }
-                }
 
-                val orphanEntries = mutableListOf<CleanupEntry>()
-                val rootDir = UniFile.fromUri(act, Uri.parse(preferences.downloadsDirectory().get()))
-                val sourceDirs = rootDir?.listFiles().orEmpty()
-                    .filter { it.isDirectory && !it.name.orEmpty().startsWith(".") }
-                for (sourceDir in sourceDirs) {
-                    val mangaDirs = sourceDir.listFiles().orEmpty()
+                    mangas.forEachIndexed { index, manga ->
+                        withContext(Dispatchers.Main) {
+                            statusText.text = manga.title
+                            progressBar.progress = index + 1
+                            countText.text = "${index + 1} / $totalLibrary • Pustaka"
+                        }
+                        val source = sourceManager.getOrStub(manga.source)
+                        for (dir in provider.findMangaDirs(manga, source)) {
+                            libraryDirUris.add(dir.uri.toString())
+                        }
+                        val readDownloaded = db.getChapters(manga)
+                            .filter { it.read && downloadManager.isChapterDownloaded(it, manga, skipCache = true) }
+                        if (readDownloaded.isNotEmpty()) {
+                            val totalBytes = provider.findChapterDirs(readDownloaded, manga, source)
+                                .sumOf { uniFileSize(it) }
+                            readEntries.add(CleanupEntry.ReadInLibrary(manga, readDownloaded, totalBytes))
+                        }
+                    }
+
+                    val orphanEntries = mutableListOf<CleanupEntry>()
+                    val rootDir = UniFile.fromUri(act, Uri.parse(preferences.downloadsDirectory().get()))
+                    val allMangaDirs = rootDir?.listFiles().orEmpty()
                         .filter { it.isDirectory && !it.name.orEmpty().startsWith(".") }
-                    for (mangaDir in mangaDirs) {
-                        if (libraryDirUris.contains(mangaDir.uri.toString())) continue
+                        .flatMap { sourceDir ->
+                            sourceDir.listFiles().orEmpty()
+                                .filter { it.isDirectory && !it.name.orEmpty().startsWith(".") }
+                        }
+
+                    val totalFolders = allMangaDirs.size
+                    if (totalFolders > 0) {
+                        withContext(Dispatchers.Main) {
+                            progressBar.isIndeterminate = false
+                            progressBar.max = totalFolders
+                            progressBar.progress = 0
+                        }
+                    }
+
+                    allMangaDirs.forEachIndexed { index, mangaDir ->
+                        val folderName = mangaDir.name.orEmpty().ifBlank { "Folder tanpa nama" }
+                        withContext(Dispatchers.Main) {
+                            statusText.text = folderName
+                            progressBar.progress = index + 1
+                            countText.text = "${index + 1} / $totalFolders • Folder download"
+                        }
+                        if (libraryDirUris.contains(mangaDir.uri.toString())) return@forEachIndexed
                         val chCount = mangaDir.listFiles().orEmpty().count { f ->
                             val name = f.name.orEmpty()
                             !name.startsWith(".") && (f.isDirectory || name.endsWith(".cbz", ignoreCase = true))
                         }
-                        if (chCount <= 0) continue
+                        if (chCount <= 0) return@forEachIndexed
                         val bytes = uniFileSize(mangaDir)
-                        val title = mangaDir.name.orEmpty().ifBlank { "Folder tanpa nama" }
-                        orphanEntries.add(CleanupEntry.NotInLibrary(mangaDir, title, chCount, bytes))
+                        orphanEntries.add(CleanupEntry.NotInLibrary(mangaDir, folderName, chCount, bytes))
                     }
-                }
 
-                readEntries.sortedByDescending { it.bytes } + orphanEntries.sortedByDescending { it.bytes }
+                    readEntries.sortedByDescending { it.bytes } + orphanEntries.sortedByDescending { it.bytes }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                progressDialog.dismiss()
+                act.toast("Pemindaian dibatalkan")
+                return@launch
+            } finally {
+                if (progressDialog.isShowing) progressDialog.dismiss()
             }
 
             if (entries.isEmpty()) {
