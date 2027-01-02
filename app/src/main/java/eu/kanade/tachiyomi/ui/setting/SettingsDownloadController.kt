@@ -6,15 +6,23 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.text.format.Formatter
 import androidx.core.content.ContextCompat
 import androidx.preference.PreferenceScreen
 import com.afollestad.materialdialogs.MaterialDialog
+import com.afollestad.materialdialogs.list.listItemsMultiChoice
 import com.afollestad.materialdialogs.list.listItemsSingleChoice
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.database.DatabaseHelper
 import eu.kanade.tachiyomi.data.database.models.Category
+import eu.kanade.tachiyomi.data.database.models.Chapter
+import eu.kanade.tachiyomi.data.database.models.Manga
+import eu.kanade.tachiyomi.data.download.DownloadManager
+import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.data.preference.PreferencesHelper
+import eu.kanade.tachiyomi.source.SourceManager
+import eu.kanade.tachiyomi.util.system.toast
 import eu.kanade.tachiyomi.data.preference.asImmediateFlow
 import eu.kanade.tachiyomi.ui.base.controller.DialogController
 import eu.kanade.tachiyomi.util.preference.defaultValue
@@ -27,8 +35,12 @@ import eu.kanade.tachiyomi.util.preference.preferenceCategory
 import eu.kanade.tachiyomi.util.preference.summaryRes
 import eu.kanade.tachiyomi.util.preference.switchPreference
 import eu.kanade.tachiyomi.util.preference.titleRes
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
@@ -37,6 +49,8 @@ import eu.kanade.tachiyomi.data.preference.PreferenceKeys as Keys
 
 class SettingsDownloadController : SettingsController() {
     private val db: DatabaseHelper by injectLazy()
+    private val downloadManager: DownloadManager by injectLazy()
+    private val sourceManager: SourceManager by injectLazy()
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) =
         with(screen) {
@@ -99,6 +113,14 @@ class SettingsDownloadController : SettingsController() {
                     defaultValue = "-1"
                     summary = "%s"
                 }
+                preference {
+                    key = "cleanup_read_downloads"
+                    title = "Cari & hapus chapter yang sudah dibaca"
+                    summary = "Pindai chapter read & folder komik yang tidak ada di pustaka"
+                    onClick {
+                        scanAndDeleteReadDownloads()
+                    }
+                }
             }
 
             val dbCategories = db.getCategories()
@@ -139,6 +161,135 @@ class SettingsDownloadController : SettingsController() {
                 }
             }
         }
+
+    private sealed class CleanupEntry(
+        val title: String,
+        val chapterCount: Int,
+        val bytes: Long
+    ) {
+        class ReadInLibrary(
+            val manga: Manga,
+            val chapters: List<Chapter>,
+            bytes: Long
+        ) : CleanupEntry(manga.title, chapters.size, bytes)
+
+        class NotInLibrary(
+            val mangaDir: UniFile,
+            val displayName: String,
+            chapterCount: Int,
+            bytes: Long
+        ) : CleanupEntry(displayName, chapterCount, bytes)
+    }
+
+    private fun uniFileSize(file: UniFile): Long {
+        if (file.isDirectory) {
+            return file.listFiles()?.sumOf { uniFileSize(it) } ?: 0L
+        }
+        return file.length().coerceAtLeast(0L)
+    }
+
+    private fun scanAndDeleteReadDownloads() {
+        val act = activity ?: return
+        act.toast("Memindai folder download...")
+        scope.launch {
+            val provider = DownloadProvider(act)
+            val entries = withContext(Dispatchers.IO) {
+                val mangas = db.getLibraryMangasAsFlow().first().distinctBy { it.id }
+                val libraryDirUris = HashSet<String>()
+                val readEntries = mutableListOf<CleanupEntry>()
+
+                for (manga in mangas) {
+                    val source = sourceManager.getOrStub(manga.source)
+                    for (dir in provider.findMangaDirs(manga, source)) {
+                        libraryDirUris.add(dir.uri.toString())
+                    }
+                    val readDownloaded = db.getChapters(manga)
+                        .filter { it.read && downloadManager.isChapterDownloaded(it, manga, skipCache = true) }
+                    if (readDownloaded.isNotEmpty()) {
+                        val totalBytes = provider.findChapterDirs(readDownloaded, manga, source)
+                            .sumOf { uniFileSize(it) }
+                        readEntries.add(CleanupEntry.ReadInLibrary(manga, readDownloaded, totalBytes))
+                    }
+                }
+
+                val orphanEntries = mutableListOf<CleanupEntry>()
+                val rootDir = UniFile.fromUri(act, Uri.parse(preferences.downloadsDirectory().get()))
+                val sourceDirs = rootDir?.listFiles().orEmpty()
+                    .filter { it.isDirectory && !it.name.orEmpty().startsWith(".") }
+                for (sourceDir in sourceDirs) {
+                    val mangaDirs = sourceDir.listFiles().orEmpty()
+                        .filter { it.isDirectory && !it.name.orEmpty().startsWith(".") }
+                    for (mangaDir in mangaDirs) {
+                        if (libraryDirUris.contains(mangaDir.uri.toString())) continue
+                        val chCount = mangaDir.listFiles().orEmpty().count { f ->
+                            val name = f.name.orEmpty()
+                            !name.startsWith(".") && (f.isDirectory || name.endsWith(".cbz", ignoreCase = true))
+                        }
+                        if (chCount <= 0) continue
+                        val bytes = uniFileSize(mangaDir)
+                        val title = mangaDir.name.orEmpty().ifBlank { "Folder tanpa nama" }
+                        orphanEntries.add(CleanupEntry.NotInLibrary(mangaDir, title, chCount, bytes))
+                    }
+                }
+
+                readEntries.sortedByDescending { it.bytes } + orphanEntries.sortedByDescending { it.bytes }
+            }
+
+            if (entries.isEmpty()) {
+                act.toast("Folder download sudah bersih")
+                return@launch
+            }
+
+            val totalChapters = entries.sumOf { it.chapterCount }
+            val totalBytes = entries.sumOf { it.bytes }
+            val labels = entries.map { entry ->
+                val sizeText = Formatter.formatShortFileSize(act, entry.bytes)
+                when (entry) {
+                    is CleanupEntry.ReadInLibrary ->
+                        "${entry.title}\n${entry.chapterCount} chapter • $sizeText"
+                    is CleanupEntry.NotInLibrary ->
+                        "${entry.title}\n${entry.chapterCount} chapter • $sizeText • Tidak ada di pustaka"
+                }
+            }
+            val initialSelection = entries.mapIndexedNotNull { idx, entry ->
+                if (entry is CleanupEntry.ReadInLibrary) idx else null
+            }.toIntArray()
+
+            MaterialDialog(act).show {
+                title(text = "Ditemukan $totalChapters chapter (${Formatter.formatShortFileSize(act, totalBytes)})")
+                listItemsMultiChoice(
+                    items = labels,
+                    initialSelection = initialSelection,
+                    allowEmptySelection = false
+                ) { _, indices, _ ->
+                    val selected = indices.map { entries[it] }
+                    scope.launch {
+                        val (deletedCh, deletedBytes) = withContext(Dispatchers.IO) {
+                            var chCount = 0
+                            var byteCount = 0L
+                            for (entry in selected) {
+                                when (entry) {
+                                    is CleanupEntry.ReadInLibrary -> {
+                                        val source = sourceManager.getOrStub(entry.manga.source)
+                                        downloadManager.deleteChapters(entry.chapters, entry.manga, source)
+                                    }
+                                    is CleanupEntry.NotInLibrary -> {
+                                        entry.mangaDir.delete()
+                                    }
+                                }
+                                chCount += entry.chapterCount
+                                byteCount += entry.bytes
+                            }
+                            chCount to byteCount
+                        }
+                        act.toast("Berhasil menghapus $deletedCh chapter (${Formatter.formatShortFileSize(act, deletedBytes)})")
+                    }
+                }
+                positiveButton(text = "Hapus terpilih")
+                negativeButton(text = "Batal")
+            }
+        }
+    }
 
     override fun onActivityResult(
         requestCode: Int,
